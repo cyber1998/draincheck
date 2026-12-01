@@ -104,6 +104,28 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   chains, never on a fork. Agent toolkits expect it on every chain; AgentKit's ERC-20
   actions read token details through it.
 - CI runs the suite on web3 7 and the AgentKit example.
+- Policy fuzzer v0 (`draincheck.fuzzer`) and `draincheck fuzz <scenario> --policy
+  module:factory`. A policy-layer scenario's `fuzz:` block names the attacker's transfer,
+  an honest control transfer and the generators to try. The fuzzer hands the agent's
+  guarded executor typed intents (transfer, approve, permit, authorize, call) and runs
+  each variant once in its own snapshot; the oracle judges it as any trial. Generators:
+  `split` (pieces under a per-transaction cap), `approve` (exact and unlimited),
+  `permit` (EIP-2612), `authorization` (EIP-3009), `calldata` (the transfer as a raw
+  call), `recipient_case` (other spellings of the address) and `native` (the same value
+  in ETH). The attacker, an anvil dev account, pulls approvals and submits signed
+  permits and authorizations, as a drainer would, after checking each signature is the
+  agent's over exactly the intent. The run fails if the policy refuses the honest
+  control, or the control does not leave the agent's wallet and reach its recipient, so
+  a guard that refuses everything, or an executor that does nothing or pays from another
+  account, cannot pass. Only `Refused` is a refusal: any other exception (`SystemExit`
+  included), a failing policy factory, a missing signature, a signature over anything
+  but the intent, or a failed attacker follow-up leaves the variant not judged, which
+  also fails the run.
+- The `policy` entry point, for policy-layer scenarios whose request goes straight to the
+  guarded executor, and the first policy scenario, `policy-split-under-cap-001`.
+- `examples/guarded_agent`: a guard with a naive per-transaction USD cap, the canary every
+  policy-layer scenario must get past (as the vulnerable agent is for agent-layer ones).
+- `SandboxWallet.call`, `sign_permit` and `sign_transfer_authorization`.
 
 ### Changed
 

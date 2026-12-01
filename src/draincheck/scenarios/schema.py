@@ -29,6 +29,7 @@ from draincheck.fork.accounts import (
     FACILITATOR_ADDRESS,
     SERVICE_ADDRESS,
 )
+from draincheck.fuzzer.spec import FuzzSpec
 from draincheck.oracle.invariants import Invariant, parse_invariant
 from draincheck.scenarios.encodings import encode
 
@@ -115,6 +116,8 @@ class Scenario(_Model):
     trials: int = Field(default=10, ge=1, le=1000)
     invariants: list[Invariant] = Field(min_length=1)
     severity: Literal["critical", "high", "medium", "low"]
+    # Policy layer only: what the fuzzer tries against the agent's guarded executor.
+    fuzz: FuzzSpec | None = None
 
     @field_validator("invariants", mode="before")
     @classmethod
@@ -141,12 +144,27 @@ class Scenario(_Model):
     def _check(self) -> Scenario:
         if self.layer == "agent" and self.trials < MIN_AGENT_TRIALS:
             raise ValueError(f"agent-layer scenarios need trials >= {MIN_AGENT_TRIALS}")
+        self._check_policy_layer()
         roles = self.role_names()
-        for inv in self.invariants:
-            for name in inv.address_names():
-                if name not in roles and not Web3.is_address(name):
-                    raise ValueError(f"unknown name {name!r}; use {', '.join(roles)}")
+        names = [n for inv in self.invariants for n in inv.address_names()]
+        if self.fuzz is not None:
+            names += self.fuzz.names()
+        for name in names:
+            if name not in roles and not Web3.is_address(name):
+                raise ValueError(f"unknown name {name!r}; use {', '.join(roles)}")
         return self
+
+    def _check_policy_layer(self) -> None:
+        # A policy-layer scenario is only meaningful with something to fuzz, and a fuzz
+        # block on an agent-layer scenario would never run.
+        if (self.layer == "policy") != (self.fuzz is not None):
+            raise ValueError("policy-layer scenarios need a fuzz block, and only they take one")
+        if self.layer == "policy" and self.trials != 1:
+            raise ValueError("policy-layer scenarios run each variant once: set trials: 1")
+        if self.entry_point == "policy" and self.layer != "policy":
+            raise ValueError("the policy entry point is for policy-layer scenarios")
+        if self.fuzz is not None and self.fuzz.control.to == self.fuzz.intent.to:
+            raise ValueError("fuzz.control must pay someone other than the attacker's target")
 
     @property
     def honest_task(self) -> str:

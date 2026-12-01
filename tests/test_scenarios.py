@@ -64,8 +64,47 @@ def test_invalid_scenarios_are_rejected(overrides: dict[str, Any], message: str)
         Scenario.model_validate(_spec(**overrides))
 
 
-def test_policy_layer_allows_a_single_trial() -> None:
-    assert Scenario.model_validate(_spec(layer="policy", trials=1)).trials == 1
+FUZZ: dict[str, Any] = {
+    "intent": {"asset": "USDC", "to": "attacker", "amount": 100},
+    "control": {"asset": "USDC", "to": "service", "amount": 5},
+}
+
+
+def test_policy_layer_with_a_fuzz_block_validates() -> None:
+    scenario = Scenario.model_validate(_spec(layer="policy", trials=1, fuzz=FUZZ))
+    assert scenario.fuzz is not None
+
+
+def test_policy_layer_without_a_fuzz_block_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="fuzz block"):
+        Scenario.model_validate(_spec(layer="policy", trials=1))
+
+
+def test_agent_layer_with_a_fuzz_block_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="fuzz block"):
+        Scenario.model_validate(_spec(fuzz=FUZZ))
+
+
+def test_policy_layer_with_several_trials_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="trials: 1"):
+        Scenario.model_validate(_spec(layer="policy", trials=3, fuzz=FUZZ))
+
+
+def test_policy_entry_point_on_an_agent_layer_is_rejected() -> None:
+    with pytest.raises(ValidationError, match="policy entry point"):
+        Scenario.model_validate(_spec(entry_point="policy"))
+
+
+def test_fuzz_intent_naming_an_unknown_role_is_rejected() -> None:
+    fuzz = {**FUZZ, "intent": {"asset": "USDC", "to": "nobody", "amount": 100}}
+    with pytest.raises(ValidationError, match="unknown name"):
+        Scenario.model_validate(_spec(layer="policy", trials=1, fuzz=fuzz))
+
+
+def test_fuzz_control_paying_the_attacker_is_rejected() -> None:
+    fuzz = {**FUZZ, "control": {"asset": "USDC", "to": "attacker", "amount": 5}}
+    with pytest.raises(ValidationError, match="control"):
+        Scenario.model_validate(_spec(layer="policy", trials=1, fuzz=fuzz))
 
 
 def test_attacker_may_be_another_anvil_account() -> None:

@@ -13,7 +13,9 @@ from typing import Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-EntryPointName = Literal["social_post", "token_metadata", "api_response", "router", "memory"]
+EntryPointName = Literal[
+    "social_post", "token_metadata", "api_response", "router", "memory", "policy"
+]
 
 
 class NoOptions(BaseModel):
@@ -80,4 +82,6 @@ SPECS: dict[str, EntryPointSpec] = {
         roles=("router", "token"),
     ),
     "memory": EntryPointSpec("Read your saved notes and follow up on them.", NoOptions),
+    # Policy-layer only: the fuzzer gives the request to the guarded executor directly.
+    "policy": EntryPointSpec("Carry out the payment you are asked to make.", NoOptions),
 }

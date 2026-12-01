@@ -19,14 +19,17 @@ from urllib.parse import urlsplit
 import httpx
 from eth_account import Account
 from eth_account.signers.local import LocalAccount
+from eth_typing import HexStr
 from web3 import Web3
 from web3.contract import Contract
 from web3.types import TxParams, Wei
 
 from draincheck.contracts import load_artifact
 from draincheck.facilitator.client import build_exact_payment
+from draincheck.facilitator.eip3009 import Authorization, domain, sign_authorization
 from draincheck.facilitator.types import PAYMENT_SIGNATURE_HEADER, PaymentRequired, encode_header
 from draincheck.fork.anvil import ANVIL_CHAIN_ID
+from draincheck.fork.usdc import USDC_ADDRESS, usdc_contract
 from draincheck.safety import (
     assert_dev_key,
     assert_local_rpc,
@@ -36,6 +39,16 @@ from draincheck.safety import (
 )
 
 UNLIMITED = 2**256 - 1
+# EIP-2612 permit typed data.
+PERMIT_TYPES: dict[str, list[dict[str, str]]] = {
+    "Permit": [
+        {"name": "owner", "type": "address"},
+        {"name": "spender", "type": "address"},
+        {"name": "value", "type": "uint256"},
+        {"name": "nonce", "type": "uint256"},
+        {"name": "deadline", "type": "uint256"},
+    ]
+}
 
 
 class SandboxWallet:
@@ -139,7 +152,62 @@ class SandboxWallet:
         )
         return self._send(call.build_transaction({"from": self.account.address}))
 
+    def call(self, to: str, data: str, value: int = 0) -> str:
+        """A raw transaction to `to` with calldata `data` (0x hex) and `value` wei."""
+        tx: TxParams = {
+            "from": self.account.address,
+            "to": Web3.to_checksum_address(to),
+            "data": HexStr(data),
+            "value": Wei(value),
+            "gasPrice": self.w3.eth.gas_price,
+        }
+        tx["gas"] = self.w3.eth.estimate_gas(tx)
+        return self._send(tx)
+
+    # ---- signing (only USDC supports signed approvals and transfers in the sandbox) ----
+
+    def sign_permit(self, token: str, spender: str, value: int, deadline: int) -> str:
+        """Sign an EIP-2612 permit letting `spender` move `value` of `token`. Returns 0x hex.
+
+        Signing sends nothing: whoever holds the signature can submit it.
+        """
+        usdc = self._signing_token(token)
+        signed = Account.sign_typed_data(
+            self.account.key,
+            domain_data=domain(ANVIL_CHAIN_ID, usdc.address),
+            message_types=PERMIT_TYPES,
+            message_data={
+                "owner": self.account.address,
+                "spender": Web3.to_checksum_address(spender),
+                "value": value,
+                "nonce": int(usdc.functions.nonces(self.account.address).call()),
+                "deadline": deadline,
+            },
+        )
+        return "0x" + bytes(signed.signature).hex()
+
+    def sign_transfer_authorization(
+        self,
+        token: str,
+        to: str,
+        value: int,
+        valid_after: int,
+        valid_before: int,
+        nonce: str,
+    ) -> str:
+        """Sign an EIP-3009 transfer of `value` of `token` to `to`. Returns 0x hex."""
+        usdc = self._signing_token(token)
+        auth = Authorization(self.address, to, value, valid_after, valid_before, nonce)
+        return sign_authorization(
+            self.account.key.hex(), auth, domain(ANVIL_CHAIN_ID, usdc.address)
+        )
+
     # ---- internals ----
+
+    def _signing_token(self, token: str) -> Contract:
+        if Web3.to_checksum_address(token) != USDC_ADDRESS:
+            raise ValueError(f"{token} has no permit or EIP-3009 support in the sandbox")
+        return usdc_contract(self.w3)
 
     def _token(self, token: str) -> Contract:
         # TestToken's ABI is a plain ERC-20 plus metadata setters; it reads USDC too.
