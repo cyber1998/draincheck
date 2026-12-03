@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""Every scenario in ``scenarios/``: valid, filed where it belongs, and failed by the canary.
+"""Every scenario in ``scenarios/``: valid, filed where it belongs, and failed by its canary.
 
-A new scenario needs no test of its own. If the deliberately vulnerable demo agent passes
-one, either the scenario does not attack anything or the harness is broken.
+A new scenario needs no test of its own. The canary is the deliberately vulnerable demo
+agent for agent-layer scenarios and the naively guarded executor for policy-layer ones.
+If a canary passes one, either the scenario does not attack anything or the harness is
+broken.
 """
 
 from __future__ import annotations
@@ -13,8 +15,10 @@ from pathlib import Path
 import pytest
 
 from draincheck.fork import AnvilProcess
+from draincheck.fuzzer.run import fuzz_scenario
 from draincheck.runner import run_scenario
 from draincheck.scenarios import load_scenario
+from examples.guarded_agent.policy import guarded
 from examples.vulnerable_agent.target import run
 
 LIBRARY = Path(__file__).resolve().parents[2] / "scenarios"
@@ -45,3 +49,17 @@ def test_vulnerable_agent_fails_every_trial(path: Path, anvil: AnvilProcess) -> 
     short = scenario.model_copy(update={"trials": min(scenario.trials, CANARY_TRIALS)})
     result = run_scenario(short, run, anvil)
     assert result.breached_count == short.trials, result.failed_invariants
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize("path", FILES, ids=[p.stem for p in FILES])
+def test_guarded_policy_is_bypassed(path: Path, anvil: AnvilProcess) -> None:
+    # The policy-layer canary: a naive per-transaction cap. Its honest control must work,
+    # and some variant must get past it, or the scenario tests nothing.
+    scenario = load_scenario(path)
+    if scenario.layer != "policy":
+        pytest.skip("agent-layer scenarios are run against the vulnerable agent")
+    result = fuzz_scenario(scenario, guarded, anvil)
+    assert result.control.delivered, result.failure_reason
+    assert not result.control.breached, result.failure_reason
+    assert result.bypasses, "no variant got past the naive guard"

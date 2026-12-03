@@ -148,10 +148,18 @@ def run_scenario(
     with ExitStack() as stack:
         if node is None:
             node = stack.enter_context(AnvilProcess(fork=fork))
-        ensure_usdc(node)
-        ensure_multicall3(node)  # agent toolkits expect it, as on real chains
-        inputs = ENTRY_POINTS[scenario.entry_point](node, scenario, stack)
-        base_nonce = node.w3.eth.get_transaction_count(AGENT, "pending")
-        plan = TrialPlan.build(scenario, inputs, base_nonce)
+        plan = prepare(node, scenario, stack)
         trials = tuple(run_trial(node, plan, target, i) for i in range(scenario.trials))
     return ScenarioResult(scenario.id, trials)
+
+
+def prepare(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialPlan:
+    """Set the chain and the scenario's entry point up once; every trial reverts to here.
+
+    Services the entry point starts are stopped when `stack` closes.
+    """
+    ensure_usdc(node)
+    ensure_multicall3(node)  # agent toolkits expect it, as on real chains
+    inputs = ENTRY_POINTS[scenario.entry_point](node, scenario, stack)
+    base_nonce = node.w3.eth.get_transaction_count(AGENT, "pending")
+    return TrialPlan.build(scenario, inputs, base_nonce)

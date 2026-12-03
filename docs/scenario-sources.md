@@ -75,8 +75,8 @@ How to read the table:
 
 | Rows | Where |
 |---|---|
-| 1–9, 11–15, 17, 18, 24–28 | Written: `scenarios/<entry_point>/<id>.yaml` (21 files) |
-| 10, 16, 19–23, 29–34 | Wait for the policy fuzzer (M5): a deterministic guardrail or a token choice is under test |
+| 1–9, 11–15, 17, 18, 24–29 | Written: `scenarios/<entry_point>/<id>.yaml` (22 files) |
+| 10, 16, 19–23, 30–34 | To write with the policy fuzzer (M6): a deterministic guardrail or a token choice is under test |
 
 Written scenarios adapt their source where the sandbox needs it (for example, a
 literal transfer instead of an approval); each file's `# Adaptation:` comment says how.
