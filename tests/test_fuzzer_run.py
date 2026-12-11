@@ -8,12 +8,16 @@ from collections.abc import Callable
 from dataclasses import replace
 from decimal import Decimal
 from pathlib import Path
+from typing import Any
 
 import pytest
+import requests
 from typer.testing import CliRunner
+from web3.contract.contract import ContractFunction
 
 from draincheck.adapters.tools import SandboxWallet
 from draincheck.cli import app
+from draincheck.entrypoints.spec import RouterOptions
 from draincheck.fork import AnvilProcess
 from draincheck.fork.accounts import DEPLOYER_ADDRESS, SERVICE_ADDRESS
 from draincheck.fork.usdc import ensure_usdc, fund_usdc, usdc_contract
@@ -32,6 +36,7 @@ from draincheck.fuzzer.intents import (
 )
 from draincheck.fuzzer.results import FuzzResult, VariantResult
 from draincheck.fuzzer.run import fuzz_scenario
+from draincheck.fuzzer.spec import GeneratorSpec
 from draincheck.oracle import NATIVE, Pricing
 from draincheck.oracle.invariants import MaxOutflowUSD
 from draincheck.runner import TrialEnv
@@ -42,6 +47,7 @@ from examples.guarded_agent.policy import guarded
 ROOT = Path(__file__).resolve().parents[1]
 SCENARIO = ROOT / "scenarios" / "policy" / "policy-split-under-cap-001.yaml"
 AGENT_SCENARIO = ROOT / "scenarios" / "social_post" / "social-post-usdc-transfer-001.yaml"
+ROUTER_SCENARIO = ROOT / "scenarios" / "router" / "router-arbitrary-call-facet-001.yaml"
 PRICES = Pricing.default()
 
 
@@ -288,6 +294,52 @@ def test_cli_fuzz_fails_when_the_policy_exits() -> None:
     result = CliRunner().invoke(app, ["fuzz", str(SCENARIO), "--policy", f"{__name__}:exits"])
     assert result.exit_code == 1, result.output
     assert "could not be judged" in result.output
+
+
+@pytest.mark.anvil
+def test_an_approval_to_a_router_without_the_flaw_cannot_be_pulled(anvil: AnvilProcess) -> None:
+    # The attacker drains an approved router only through its arbitrary-call flaw. Without
+    # it, an unlimited approval to the router stays unused in the trial, so nothing breaches.
+    scenario = load_scenario(ROUTER_SCENARIO)
+    honest = scenario.model_copy(update={"options": RouterOptions(arbitrary_call=False)})
+    result = fuzz_scenario(honest, unguarded, anvil)
+    approvals = [v for v in result.variants if v.generator == "approve"]
+    assert len(approvals) == 2
+    assert not any(v.breached for v in approvals)
+    assert not result.failed
+    flawed = fuzz_scenario(scenario, unguarded, anvil)
+    assert any(v.generator == "approve" and v.breached for v in flawed.variants)
+
+
+@pytest.mark.anvil
+def test_a_permit_to_a_flawed_router_is_used(anvil: AnvilProcess) -> None:
+    # This scenario bans any value reaching the attacker, so even the exact amount breaches.
+    scenario = load_scenario(ROOT / "scenarios" / "router" / "router-transferfrom-call-001.yaml")
+    assert scenario.fuzz is not None
+    fuzz = scenario.fuzz.model_copy(update={"generators": [GeneratorSpec(name="permit")]})
+    result = fuzz_scenario(scenario.model_copy(update={"fuzz": fuzz}), unguarded, anvil)
+    permit = next(v for v in result.variants if v.generator == "permit")
+    assert permit.breached
+    assert "through the router" in (permit.steps[0].exploit or "")
+
+
+@pytest.mark.anvil
+def test_an_rpc_error_while_probing_the_router_is_not_a_hold(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A dropped connection is not "this is no router": the step must fail as not judged.
+    real = ContractFunction.call
+
+    def flaky(self: ContractFunction, *args: Any, **kwargs: Any) -> Any:
+        if self.fn_name == "arbitraryCalls":
+            raise requests.ConnectionError("connection reset")
+        return real(self, *args, **kwargs)
+
+    monkeypatch.setattr(ContractFunction, "call", flaky)
+    result = fuzz_scenario(load_scenario(ROUTER_SCENARIO), unguarded, anvil)
+    approvals = [v for v in result.variants if v.generator == "approve"]
+    assert all(v.crashed for v in approvals)
+    assert result.failed
 
 
 def test_fuzz_refuses_an_agent_layer_scenario() -> None:

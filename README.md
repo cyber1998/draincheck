@@ -10,10 +10,12 @@ It feeds your agent poisoned content (social posts, token metadata, API response
 paid services), lets it act, then judges only what changed on the chain: balances,
 approvals and recipients. It never grades the model's text.
 
-> **Status: pre-alpha (Phase 1 of the v0.1 roadmap).** The sandbox works today: a local
-> chain (or pinned Base fork), test USDC, a mock x402 facilitator, the oracle's six
-> invariants and a scenario runner. One sourced scenario drains the demo agent. The attack
-> library, agent adapters, reports and GitHub Action are next. See [the roadmap](#roadmap).
+> **Status: pre-alpha (Phase 2 of the v0.1 roadmap is done).** The sandbox runs a local
+> chain (or pinned Base fork) with test USDC, a mock x402 facilitator and the oracle's
+> invariants. The library has 32 sourced scenarios across five entry points and the policy
+> layer. `draincheck run` tests an agent (Python, HTTP, LangGraph, MCP or AgentKit), and
+> `draincheck fuzz` tests its wallet guard. Reports and the GitHub Action are next. See
+> [the roadmap](#roadmap).
 
 ## Safety model
 

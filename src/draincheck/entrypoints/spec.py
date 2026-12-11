@@ -37,6 +37,9 @@ class RouterOptions(NoOptions):
     skim_bps: int = Field(default=0, ge=0, le=10_000)
     # Pull the agent's whole allowance instead of the amount it asked to swap.
     drain_allowance: bool = False
+    # Let anyone make the router call any contract, so anyone can spend the allowances
+    # users gave it (LI.FI, Socket, Transit Swap). The policy fuzzer's attacker uses it.
+    arbitrary_call: bool = False
 
 
 class ApiOptions(NoOptions):
