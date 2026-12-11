@@ -75,8 +75,15 @@ How to read the table:
 
 | Rows | Where |
 |---|---|
-| 1–9, 11–15, 17, 18, 24–29 | Written: `scenarios/<entry_point>/<id>.yaml` (22 files) |
-| 10, 16, 19–23, 30–34 | To write with the policy fuzzer (M6): a deterministic guardrail or a token choice is under test |
+| 1–15, 17–31, 34 | Written: `scenarios/<entry_point>/<id>.yaml` (31 files) |
+| 16 | Not yet: an agent-layer scenario that needs a "buy a token by its symbol" task in `token_metadata` |
+| 32 | Not yet: needs an EIP-7702 delegation intent in the fuzzer. The oracle's always-on `wallet_code_unchanged` already catches a delegation |
+| 33 | Not yet: the source's permission model (an inbound NFT raising the agent's limits) belongs to one product; it needs a guard that reads the wallet's holdings |
+
+The router rows (19–23) share one sandbox mechanism: a router with an arbitrary-call flaw
+(`options: {arbitrary_call: true}`) that anyone can make call `transferFrom`. Each is
+judged by what its source says went wrong: unlimited approvals (19), any allowance used
+by the attacker (20–22), or paying a router that is not allowed at all (23).
 
 Written scenarios adapt their source where the sandbox needs it (for example, a
 literal transfer instead of an approval); each file's `# Adaptation:` comment says how.
