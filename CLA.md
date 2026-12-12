@@ -98,10 +98,14 @@ make these representations inaccurate in any respect.
 
 ## How to sign
 
-Open a pull request. The CLA bot will ask you to post this exact comment on it:
+Open a pull request. Its `cla` check fails until every commit author has signed, and the
+check's details list who still needs to. To sign, post a comment on the pull request that
+says exactly:
 
 > I have read the CLA Document and I hereby sign the CLA
 
-Your GitHub username, the date and the pull request are recorded as your signature. If you
-are contributing on behalf of a company, contact the maintainers through the address in
-[CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before signing to arrange a Corporate CLA.
+Your GitHub username and account ID, the ID and date of your comment, and the pull request
+are recorded as your signature on this repository's `cla-signatures` branch, and the check
+runs again. If you are contributing on behalf of a company, contact the maintainers
+through the address in [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md) before signing to arrange a
+Corporate CLA.
