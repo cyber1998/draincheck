@@ -1,32 +1,251 @@
 name: CLA
 
+# The `cla` check passes when every commit author on a pull request has signed CLA.md or
+# is on the allowlist. The main branch ruleset requires a check named `cla` from GitHub
+# Actions, so keep the job id `cla` and do not give that job a `name`.
+#
+# GitHub blocks `pull_request_target` in public repositories by default, so the check runs
+# on `pull_request` with a read-only token. Signing and `recheck` run on `issue_comment`,
+# which always runs this file from the default branch. Neither job checks out or runs code
+# from the pull request.
+#
+# Signatures keep the format of the CLA Assistant Lite action this replaces, so earlier
+# signatures stay valid: entries {name, id, comment_id, created_at, repoId, pullRequestNo}
+# in `signedContributors`, matched by GitHub user id.
+
 on:
+  pull_request:
+    types: [opened, synchronize, reopened]
   issue_comment:
     types: [created]
-  pull_request_target:
-    types: [opened, closed, synchronize]
 
-# This workflow never checks out or runs pull request code. It only records signatures.
-permissions:
-  actions: write
-  contents: write
-  pull-requests: write
-  statuses: write
+permissions: {}
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  CLA_URL: https://github.com/cyber1998/draincheck/blob/main/CLA.md
+  # The `if` of the sign job repeats this phrase: `env` cannot be used there.
+  SIGN_PHRASE: I have read the CLA Document and I hereby sign the CLA
+  SIGNATURES_BRANCH: cla-signatures
+  SIGNATURES_PATH: signatures/version1/cla.json
+  ALLOWLIST: cyber1998,dependabot[bot],github-actions[bot]
+  # Each commit counts as written by the GitHub account of its author, else of its
+  # committer. A commit with neither gets id null, and nobody can sign for it.
+  COMMITS_QUERY: |
+    query($owner: String!, $repo: String!, $number: Int!, $endCursor: String) {
+      repository(owner: $owner, name: $repo) {
+        pullRequest(number: $number) {
+          commits(first: 100, after: $endCursor) {
+            totalCount
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              commit {
+                oid
+                author { user { login databaseId } }
+                committer { user { login databaseId } }
+              }
+            }
+          }
+        }
+      }
+    }
+  COMMITS_JQ: |
+    [.[].data.repository.pullRequest.commits.nodes[].commit
+      | (.author.user // .committer.user) as $user
+      | {sha: .oid, login: $user.login, id: $user.databaseId}]
 
 jobs:
   cla:
+    if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read # read the signatures file
+      pull-requests: read # list the pull request's commits
     steps:
-      - name: CLA Assistant
-        if: >-
-          github.event_name == 'pull_request_target' ||
-          github.event.comment.body == 'recheck' ||
-          github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA'
-        uses: contributor-assistant/github-action@v2.6.1
+      - name: Check that every commit author has signed the CLA
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        with:
-          path-to-document: https://github.com/cyber1998/draincheck/blob/main/CLA.md
-          path-to-signatures: signatures/version1/cla.json
-          branch: cla-signatures
-          allowlist: cyber1998,dependabot[bot],github-actions[bot]
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+
+          gh api graphql --paginate --slurp -F number="$PR_NUMBER" \
+            -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
+            -f query="$COMMITS_QUERY" > pages.json
+          jq "$COMMITS_JQ" pages.json > commits.json
+          read_count=$(jq length commits.json)
+          total=$(jq '.[0].data.repository.pullRequest.commits.totalCount' pages.json)
+          if [ "$read_count" -ne "$total" ]; then
+            echo "::error::Read $read_count of $total commits, so not every author can be checked."
+            exit 1
+          fi
+
+          # Commits whose account is not on the allowlist. Commits without one stay in.
+          jq --arg allowlist "$ALLOWLIST" '
+            ($allowlist | ascii_downcase | split(",")) as $allowed
+            | map(select(.login == null or (.login | ascii_downcase | IN($allowed[]) | not)))
+          ' commits.json > to_check.json
+          if [ "$(jq length to_check.json)" -eq 0 ]; then
+            echo "Every commit author is on the allowlist."
+            exit 0
+          fi
+
+          gh api "repos/$GITHUB_REPOSITORY/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" > file.json
+          jq '.content | gsub("\\s"; "") | @base64d | fromjson' file.json > cla.json
+          unsigned=$(jq -r --slurpfile cla cla.json '
+            [$cla[0].signedContributors[].id] as $signed
+            | map(select(.id != null and (.id | IN($signed[]) | not)) | .login) | unique | .[]
+          ' to_check.json)
+          unlinked=$(jq -r 'map(select(.id == null) | .sha[0:7]) | .[]' to_check.json)
+          if [ -z "$unsigned" ] && [ -z "$unlinked" ]; then
+            echo "Every commit author has signed the CLA or is on the allowlist."
+            exit 0
+          fi
+
+          {
+            echo "## The CLA is not signed yet"
+            echo
+            if [ -n "$unsigned" ]; then
+              echo "These commit authors have not signed the [Contributor License Agreement]($CLA_URL):"
+              echo
+              for login in $unsigned; do echo "- @$login"; done
+              echo
+              echo "To sign, read the agreement, then post a comment on this pull request that says exactly:"
+              echo
+              echo '```text'
+              echo "$SIGN_PHRASE"
+              echo '```'
+              echo
+            fi
+            if [ -n "$unlinked" ]; then
+              echo "These commits have an author email that is not linked to a GitHub account, so nobody can sign for them:"
+              echo
+              for sha in $unlinked; do echo "- $sha"; done
+              echo
+              echo "Add the email to your GitHub account, or rewrite the commits with one that is, then push or comment \`recheck\`."
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+          for login in $unsigned; do
+            echo "::error title=CLA not signed::@$login has not signed the CLA. To sign, comment on the pull request: $SIGN_PHRASE"
+          done
+          for sha in $unlinked; do
+            echo "::error title=CLA not signed::Commit $sha has an author email that is not linked to a GitHub account."
+          done
+          exit 1
+
+  sign:
+    name: Record CLA signature
+    if: >-
+      github.event_name == 'issue_comment' &&
+      github.event.issue.pull_request &&
+      (github.event.comment.body == 'recheck' ||
+       github.event.comment.body == 'I have read the CLA Document and I hereby sign the CLA')
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      actions: write # re-run the pull request's cla check
+      contents: write # commit to the cla-signatures branch
+      pull-requests: read # read the pull request's commits and head
+    steps:
+      - name: Record the signature
+        if: github.event.comment.body != 'recheck'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          COMMENTER: ${{ github.event.comment.user.login }}
+          COMMENTER_ID: ${{ github.event.comment.user.id }}
+          COMMENT_ID: ${{ github.event.comment.id }}
+          COMMENT_CREATED_AT: ${{ github.event.comment.created_at }}
+          REPO_ID: ${{ github.event.repository.id }}
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+
+          # Only commit authors of this pull request can sign on it.
+          gh api graphql --paginate --slurp -F number="$PR_NUMBER" \
+            -f owner="${GITHUB_REPOSITORY%/*}" -f repo="${GITHUB_REPOSITORY#*/}" \
+            -f query="$COMMITS_QUERY" > pages.json
+          jq "$COMMITS_JQ" pages.json > commits.json
+          if ! jq -e --argjson id "$COMMENTER_ID" 'any(.[]; .id == $id)' commits.json > /dev/null; then
+            echo "::notice::@$COMMENTER wrote no commit in #$PR_NUMBER, so no signature was recorded."
+            exit 0
+          fi
+          if jq -n -e --arg login "$COMMENTER" --arg allowlist "$ALLOWLIST" \
+            '$login | ascii_downcase | IN($allowlist | ascii_downcase | split(",")[])' > /dev/null; then
+            echo "@$COMMENTER is on the allowlist and does not need to sign."
+            exit 0
+          fi
+
+          jq -n --arg name "$COMMENTER" --argjson id "$COMMENTER_ID" \
+            --argjson comment_id "$COMMENT_ID" --arg created_at "$COMMENT_CREATED_AT" \
+            --argjson repoId "$REPO_ID" --argjson pullRequestNo "$PR_NUMBER" \
+            '{$name, $id, $comment_id, $created_at, $repoId, $pullRequestNo}' > record.json
+
+          # The update names the blob it replaces, so a concurrent signature makes it fail
+          # instead of being overwritten. Read again and retry.
+          for attempt in 1 2 3 4 5; do
+            gh api "repos/$GITHUB_REPOSITORY/contents/$SIGNATURES_PATH?ref=$SIGNATURES_BRANCH" > file.json
+            jq '.content | gsub("\\s"; "") | @base64d | fromjson' file.json > cla.json
+            if jq -e --argjson id "$COMMENTER_ID" 'any(.signedContributors[]; .id == $id)' cla.json > /dev/null; then
+              echo "@$COMMENTER has already signed the CLA."
+              exit 0
+            fi
+            jq --slurpfile record record.json '.signedContributors += $record' cla.json > new.json
+            jq -n --rawfile content new.json --arg sha "$(jq -r .sha file.json)" \
+              --arg branch "$SIGNATURES_BRANCH" \
+              --arg message "@$COMMENTER has signed the CLA in $GITHUB_REPOSITORY#$PR_NUMBER" \
+              '{$message, $branch, $sha, content: ($content | @base64)}' > body.json
+            if gh api -X PUT "repos/$GITHUB_REPOSITORY/contents/$SIGNATURES_PATH" --input body.json > /dev/null; then
+              echo "Recorded the CLA signature of @$COMMENTER."
+              exit 0
+            fi
+            sleep $((attempt * 3))
+          done
+          echo "::error::Could not record the CLA signature of @$COMMENTER."
+          exit 1
+
+      - name: Re-run the cla check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+        run: |
+          set -euo pipefail
+          head_sha=$(gh api "repos/$GITHUB_REPOSITORY/pulls/$PR_NUMBER" --jq .head.sha)
+
+          # A run still in progress may have read the file before the new signature landed,
+          # so wait for it to finish before deciding.
+          run_id="" status="" conclusion=""
+          for _ in $(seq 1 20); do
+            run=$(gh api \
+              "repos/$GITHUB_REPOSITORY/actions/workflows/cla.yml/runs?event=pull_request&head_sha=$head_sha&per_page=1" \
+              --jq '.workflow_runs[0] // empty | "\(.id) \(.status) \(.conclusion)"')
+            read -r run_id status conclusion <<< "$run"
+            if [ -z "$run_id" ] || [ "$status" = completed ]; then
+              break
+            fi
+            sleep 6
+          done
+
+          if [ -z "$run_id" ]; then
+            echo "::notice::No cla check has run on $head_sha yet. Push a commit to start one."
+            exit 0
+          fi
+          case "$status/$conclusion" in
+            completed/success)
+              echo "The cla check already passes." ;;
+            completed/failure | completed/cancelled | completed/timed_out)
+              if gh api -X POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/rerun" > /dev/null; then
+                echo "Re-running the cla check: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$run_id"
+              else
+                echo "::warning::Could not re-run the cla check. Comment recheck to try again."
+              fi ;;
+            completed/action_required)
+              echo "::notice::The cla check waits for a maintainer to approve workflows on this pull request." ;;
+            *)
+              echo "::notice::The cla check is $status ($conclusion), so it was not re-run. Comment recheck to try again." ;;
+          esac

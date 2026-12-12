@@ -61,14 +61,20 @@ Before we can merge your first pull request, you need to sign the
 your contribution; the CLA grants the project the rights it needs to distribute it under
 the Apache License 2.0 and future versions of the project's licensing.
 
-Signing takes one comment. When you open your first pull request, the CLA bot will ask you
-to post:
+Signing takes one comment. On your first pull request, the `cla` check fails until you
+sign, and its details list who still needs to. Post this comment on the pull request,
+with nothing else in it:
 
 > I have read the CLA Document and I hereby sign the CLA
 
-The bot records your signature and you will not be asked again. If you contribute on
-behalf of your employer, make sure you have their permission to sign, as the CLA
-describes.
+The CLA workflow records your signature and runs the check again, and you will not be
+asked again. If the check still fails, comment `recheck`. The check finds you through the
+email on your commits, so commit with an email that is linked to your GitHub account. On a
+first pull request from a fork, a maintainer may have to approve the workflow runs before
+the check appears.
+
+If you contribute on behalf of your employer, make sure you have their permission to sign,
+as the CLA describes.
 
 ## Licensing of contributions
 

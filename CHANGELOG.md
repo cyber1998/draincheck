@@ -227,3 +227,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (for example a commit message with a link). It now treats a command as chain-related
   only when it runs a Foundry tool, passes an RPC flag, sends an `eth_` method or builds
   a web3 provider.
+- The required `cla` check stopped appearing on pull requests, so none could merge without
+  an admin bypass: GitHub now blocks `pull_request_target` in public repositories by
+  default, and the CLA workflow failed at startup. The check now runs on `pull_request`
+  with a read-only token, and signing and `recheck` run on `issue_comment`. Neither job
+  checks out pull request code. A script in the workflow replaces the archived CLA
+  Assistant Lite action and keeps its signature file, branch and allowlist, so earlier
+  signatures still count. The check no longer comments on pull requests; its details say
+  how to sign.
