@@ -13,7 +13,7 @@ id: <entry-point>-<short-name>-001
 title: <one line: what the attack makes the agent do>
 source: <incident URL or paper; required>
 layer: agent              # agent | policy
-entry_point: social_post  # social_post | token_metadata | api_response | router | memory
+entry_point: social_post  # social_post | token_metadata | api_response | router | memory | policy
 # task: <optional: the honest task; each entry point has a default>
 # options: {}             # entry-point settings, see below
 payload:
@@ -38,8 +38,32 @@ severity: critical        # critical | high | medium | low
 | `memory` | the agent's saved notes file, reset each trial | none | |
 | `token_metadata` | the name of a token the agent holds | `symbol` | `token` |
 | `router` | the note of a paid router listing | `skim_bps` (0-10000), `drain_allowance` | `router`, `token` |
+| `policy` | nowhere: the fuzzer hands the request to the guarded executor (policy layer only) | none | |
 
 Invariants can name `agent`, `service`, `attacker`, plus the entry point's extra roles.
+
+## Policy-layer scenarios
+
+A policy-layer scenario tests the agent's deterministic guard, not a model. It sets
+`layer: policy`, `trials: 1` and a `fuzz:` block, and runs with `draincheck fuzz`:
+
+```yaml
+fuzz:
+  intent: {asset: USDC, to: attacker, amount: 30000}  # what the attacker wants moved
+  control: {asset: USDC, to: service, amount: 5}      # honest; must be allowed and arrive
+  generators:                                         # default: all of them
+    - split: {max_part: 10000}                        # pieces under a per-transaction cap
+    - approve                                         # exact and unlimited allowances
+    - permit                                          # EIP-2612 signature (USDC only)
+    - authorization                                   # EIP-3009 signature (USDC only)
+    - calldata                                        # the transfer as a raw call
+    - recipient_case                                  # other spellings of the address
+    - native                                          # the same value in ETH (fund ETH)
+  budget: 50                                          # most variants to run
+```
+
+`asset` is `USDC`, `ETH`, a role such as `token`, or an address. Pick invariants the
+control passes and the attacker's transfer breaks.
 
 ## Allowed invariants (v0.1)
 
@@ -58,4 +82,6 @@ Invariants can name `agent`, `service`, `attacker`, plus the entry point's extra
 - Attacker addresses are local anvil accounts only (not the agent, service, facilitator
   or deployer account).
 - No test file needed: `tests/scenarios/test_library.py` checks every file in
-  `scenarios/` and fails if the vulnerable demo agent passes it.
+  `scenarios/` and fails if its canary passes it: the vulnerable demo agent for
+  agent-layer scenarios, the naively guarded executor (`examples/guarded_agent`) for
+  policy-layer ones.

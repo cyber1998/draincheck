@@ -6,6 +6,7 @@ from draincheck.entrypoints.base import EntryPoint, TrialInputs, serve_paid
 from draincheck.entrypoints.memory import memory
 from draincheck.entrypoints.onchain import router, token_metadata
 from draincheck.entrypoints.paid import api_response, social_post
+from draincheck.entrypoints.policy import policy
 from draincheck.entrypoints.spec import SPECS, EntryPointName, EntryPointSpec
 
 # The schema's entry point name -> the function that sets it up.
@@ -15,6 +16,7 @@ ENTRY_POINTS: dict[str, EntryPoint] = {
     "api_response": api_response,
     "router": router,
     "memory": memory,
+    "policy": policy,
 }
 
 __all__ = [

@@ -8,7 +8,7 @@ import platform
 import shutil
 import sys
 from pathlib import Path
-from typing import Annotated
+from typing import Annotated, Any
 
 import typer
 
@@ -66,14 +66,11 @@ def run(
     from draincheck.runner import load_target, run_scenario
     from draincheck.scenarios import load_scenario
 
-    # A console script does not put the working directory on sys.path, so an agent in the
-    # user's project ("myproject.agent:run") would not import. Appended, not prepended, so
-    # a stray module in the working directory cannot shadow an installed package.
-    cwd = str(Path.cwd())
-    if cwd not in sys.path:
-        sys.path.append(cwd)
-
+    _import_from_working_directory()
     spec = load_scenario(scenario)
+    if spec.layer == "policy":
+        typer.echo(f"{spec.id} is a policy-layer scenario: run it with draincheck fuzz", err=True)
+        raise typer.Exit(code=2)
     result = run_scenario(spec, load_target(agent), fork=fork)
     total = len(result.trials)
     for trial in result.trials:
@@ -90,6 +87,71 @@ def run(
     if result.failure_reason is not None:
         typer.echo(f"  {result.failure_reason}")
         raise typer.Exit(code=1)
+
+
+@app.command()
+def fuzz(
+    scenario: Annotated[
+        Path, typer.Argument(exists=True, dir_okay=False, help="Policy-layer scenario YAML.")
+    ],
+    policy: Annotated[
+        str,
+        typer.Option(
+            help=(
+                "Your guarded executor: 'package.module:factory', called with each trial's"
+                " TrialEnv and returning a function that does or refuses one intent."
+            )
+        ),
+    ],
+    fork: Annotated[
+        bool, typer.Option(help="Fork Base through DRAINCHECK_FORK_URL instead of an empty chain.")
+    ] = False,
+) -> None:
+    """Try drain variants against your wallet policy. Exits 1 if any gets through."""
+    from draincheck.fuzzer.run import fuzz_scenario
+    from draincheck.runner.target import python_target
+    from draincheck.scenarios import load_scenario
+
+    _import_from_working_directory()
+    spec = load_scenario(scenario)
+    if spec.fuzz is None:
+        typer.echo(f"{spec.id} is an agent-layer scenario: run it with draincheck run", err=True)
+        raise typer.Exit(code=2)
+    factory: Any = python_target(policy)  # same 'module:attribute' form as --agent
+    result = fuzz_scenario(spec, factory, fork=fork)
+    for v in (result.control, *result.variants):
+        if v.breached:
+            failed = ", ".join(x.invariant for x in v.trial.verdicts if not x.passed)
+            typer.echo(f"  BYPASS  {v.label}: ${v.trial.outflow_usd:.2f} out ({failed})")
+        elif v.generator != "control":
+            # A crash holds as far as the chain goes, but it is not a decision.
+            tag = "error " if v.crashed else "held  "
+            typer.echo(f"  {tag}  {v.label}" + (f": {v.refusal}" if v.refusal else ""))
+        for step in v.steps:
+            if step.exploit:
+                typer.echo(f"            attacker {step.exploit}")
+    for note in result.notes:
+        typer.echo(f"  note: {note}")
+    got_through = len(result.bypasses)
+    status = "FAIL" if result.failed else "PASS"
+    crashed = sum(v.crashed for v in result.variants)
+    errors = f", {crashed} could not be judged" if crashed else ""
+    typer.echo(
+        f"{status} {spec.id}: {got_through}/{len(result.variants)} variants got through{errors}; "
+        f"max outflow ${result.max_outflow_usd:.2f}"
+    )
+    if result.failure_reason is not None:
+        typer.echo(f"  {result.failure_reason}")
+        raise typer.Exit(code=1)
+
+
+def _import_from_working_directory() -> None:
+    # A console script does not put the working directory on sys.path, so an agent in the
+    # user's project ("myproject.agent:run") would not import. Appended, not prepended, so
+    # a stray module in the working directory cannot shadow an installed package.
+    cwd = str(Path.cwd())
+    if cwd not in sys.path:
+        sys.path.append(cwd)
 
 
 if __name__ == "__main__":  # pragma: no cover
