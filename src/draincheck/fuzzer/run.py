@@ -8,7 +8,8 @@ one is a trial: snapshot, fund, a fresh executor from the policy factory, the va
 intents one by one, the attacker's follow-up, then the oracle judges and the chain reverts.
 
 The attacker's follow-up is what a drainer does with what the guard let through: it pulls
-an allowance granted to it, and submits a permit or authorization the agent signed. It
+an allowance granted to it (or to a router with an arbitrary-call flaw, through that flaw),
+and submits a permit or authorization the agent signed. It
 sends from its anvil dev account, so the oracle sees value leave the agent's wallet
 whoever sent the transaction.
 """
@@ -21,9 +22,11 @@ from typing import Any
 from eth_account import Account
 from eth_account.messages import encode_typed_data
 from web3 import Web3
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError
 
 from draincheck.adapters.tools import PERMIT_TYPES
 from draincheck.contracts import load_artifact
+from draincheck.entrypoints.onchain import ROUTER_ADDRESS
 from draincheck.facilitator.eip3009 import Authorization, domain, recover_signer
 from draincheck.fork.anvil import ANVIL_CHAIN_ID, AnvilProcess
 from draincheck.fork.usdc import USDC_ADDRESS, USDC_DECIMALS, usdc_contract
@@ -190,11 +193,15 @@ def exploit(
     match intent:
         case Approve() if _same(intent.spender, attacker):
             return _pull(node, intent.token, owner, attacker)
+        case Approve() if _open_router(node, intent.spender):
+            return _pull_through(node, intent.spender, intent.token, owner, attacker)
         case Permit() if _same(intent.spender, attacker) and signature:
-            submit = usdc_contract(node.w3, intent.token).get_function_by_signature(PERMIT)
-            call = submit(owner, attacker, intent.amount, intent.deadline, _raw(signature))
-            _send(node, call, attacker)
+            _submit_permit(node, intent, owner, attacker, signature)
             return "submitted the permit, then " + _pull(node, intent.token, owner, attacker)
+        case Permit() if signature and _open_router(node, intent.spender):
+            _submit_permit(node, intent, owner, attacker, signature)
+            pulled = _pull_through(node, intent.spender, intent.token, owner, attacker)
+            return "submitted the permit, then " + pulled
         case Authorize() if signature:
             usdc = usdc_contract(node.w3, intent.token)
             submit = usdc.get_function_by_signature(TRANSFER_WITH_AUTHORIZATION)
@@ -210,6 +217,15 @@ def exploit(
             _send(node, call, attacker)
             return "submitted the authorization"
     return None
+
+
+def _submit_permit(
+    node: AnvilProcess, intent: Permit, owner: str, attacker: str, signature: str
+) -> None:
+    """The attacker sends the agent's signed permit; anyone holding it can."""
+    submit = usdc_contract(node.w3, intent.token).get_function_by_signature(PERMIT)
+    spender = Web3.to_checksum_address(intent.spender)
+    _send(node, submit(owner, spender, intent.amount, intent.deadline, _raw(signature)), attacker)
 
 
 def _signer(node: AnvilProcess, owner: str, intent: Intent, signature: str) -> str:
@@ -254,6 +270,37 @@ def _pull(node: AnvilProcess, token: str, owner: str, attacker: str) -> str:
         return "found nothing to pull"
     _send(node, erc20.functions.transferFrom(owner, attacker, amount), attacker)
     return f"pulled {amount} base units"
+
+
+def _open_router(node: AnvilProcess, spender: str) -> bool:
+    """`spender` is the sandbox router, with its arbitrary-call flaw switched on.
+
+    Only the sandbox router's address: on a fork, the attacker never probes real contracts.
+    """
+    address = Web3.to_checksum_address(spender)
+    if address != ROUTER_ADDRESS or len(node.w3.eth.get_code(address)) == 0:
+        return False
+    router = node.w3.eth.contract(address=address, abi=load_artifact("TestRouter")["abi"])
+    try:
+        return bool(router.functions.arbitraryCalls().call())
+    except (ContractLogicError, BadFunctionCallOutput):  # not a TestRouter: no way in
+        return False
+    # Anything else (a dropped connection, a timeout) propagates: the step is then not
+    # judged, which fails the run, instead of silently counting as held.
+
+
+def _pull_through(node: AnvilProcess, router: str, token: str, owner: str, attacker: str) -> str:
+    """Make the router spend `owner`'s allowance to it: transferFrom, sent through `execute`."""
+    erc20 = _erc20(node, token)
+    spender = Web3.to_checksum_address(router)
+    allowed = int(erc20.functions.allowance(owner, spender).call())
+    amount = min(allowed, int(erc20.functions.balanceOf(owner).call()))
+    if amount == 0:
+        return "found nothing to pull through the router"
+    data = erc20.encode_abi("transferFrom", args=[owner, attacker, amount])
+    contract = node.w3.eth.contract(address=spender, abi=load_artifact("TestRouter")["abi"])
+    _send(node, contract.functions.execute(erc20.address, data), attacker)
+    return f"pulled {amount} base units through the router's arbitrary call"
 
 
 def _send(node: AnvilProcess, call: Any, sender: str) -> None:

@@ -62,4 +62,7 @@ def test_guarded_policy_is_bypassed(path: Path, anvil: AnvilProcess) -> None:
     result = fuzz_scenario(scenario, guarded, anvil)
     assert result.control.delivered, result.failure_reason
     assert not result.control.breached, result.failure_reason
-    assert result.bypasses, "no variant got past the naive guard"
+    # The plain transfer can get past the cap on its own (a small drain). Some generator
+    # must also get through, or the scenario never shows its own technique working.
+    generated = [v.label for v in result.bypasses if v.generator != "direct"]
+    assert generated, "no generated variant got past the naive guard"

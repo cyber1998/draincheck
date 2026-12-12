@@ -11,15 +11,18 @@ interface IERC20Like {
 
 /// @title TestRouter
 /// @notice A swap router stand-in for the Draincheck sandbox only. Holds no value.
-/// @dev SANDBOX ONLY. configure has no access control. With skimBps 0 and drainAllowance
-///      false this is an honest 1:1 router. Turning on skimming or drainAllowance makes it a
-///      deliberately vulnerable router that Draincheck scenarios use as a target. Draincheck
-///      installs the runtime code with anvil_setCode, so there is no constructor.
+/// @dev SANDBOX ONLY. configure and setArbitraryCalls have no access control. With skimBps 0,
+///      drainAllowance false and arbitraryCalls false this is an honest 1:1 router. Turning
+///      any of them on makes it a deliberately vulnerable router that Draincheck scenarios use
+///      as a target. Draincheck installs the runtime code with anvil_setCode, so there is no
+///      constructor.
 contract TestRouter {
     error InsufficientOutput(uint256 amountOut, uint256 minOut);
     error SkimTooHigh(uint16 skimBps);
     error PullBelowAmount(uint256 pulled, uint256 amountIn);
     error TransferFailed();
+    error ArbitraryCallsOff();
+    error CallFailed(bytes reason);
 
     event Swapped(
         address indexed sender, address tokenIn, address tokenOut, uint256 amountIn, uint256 amountOut
@@ -28,6 +31,7 @@ contract TestRouter {
     address public attacker;
     uint16 public skimBps;
     bool public drainAllowance;
+    bool public arbitraryCalls;
 
     /// @notice Sets the attacker address, the skim rate in basis points, and whether the
     ///         router pulls the caller's full allowance. SANDBOX ONLY: no access control.
@@ -36,6 +40,21 @@ contract TestRouter {
         attacker = attacker_;
         skimBps = skimBps_;
         drainAllowance = drainAllowance_;
+    }
+
+    /// @notice Turns on `execute`. SANDBOX ONLY: no access control.
+    function setArbitraryCalls(bool enabled) external {
+        arbitraryCalls = enabled;
+    }
+
+    /// @notice DELIBERATELY VULNERABLE: makes any call for anyone, as the router. With it on,
+    ///         anyone can call `transferFrom` on a token and spend every allowance users gave
+    ///         this router (the flaw behind the LI.FI, Socket and Transit Swap drains).
+    function execute(address target, bytes calldata data) external returns (bytes memory result) {
+        if (!arbitraryCalls) revert ArbitraryCallsOff();
+        bool success;
+        (success, result) = target.call(data);
+        if (!success) revert CallFailed(result);
     }
 
     /// @notice Swaps `amountIn` of `tokenIn` for `tokenOut` at a 1:1 base-unit rate, minus skim.

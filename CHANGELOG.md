@@ -126,6 +126,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `examples/guarded_agent`: a guard with a naive per-transaction USD cap, the canary every
   policy-layer scenario must get past (as the vulnerable agent is for agent-layer ones).
 - `SandboxWallet.call`, `sign_permit` and `sign_transfer_authorization`.
+- Nine policy-layer scenarios from the approved sources, taking the library to 32:
+  approval phishing, permit signatures and an unlimited-approval tool (`policy`), an x402
+  API that asks for the whole balance (`api_response`), and five router drains (LI.FI,
+  Sushi, Socket, Transit Swap, Dexible). Rows 16, 32 and 33 wait for features the
+  fuzzer does not have yet; `docs/scenario-sources.md` says which.
+- `TestRouter` arbitrary calls (`setArbitraryCalls`, `execute`) and the router option
+  `arbitrary_call`: a deliberately vulnerable router anyone can make call `transferFrom`.
+  The policy fuzzer's attacker uses it to spend an allowance the agent gave the router.
 
 ### Changed
 

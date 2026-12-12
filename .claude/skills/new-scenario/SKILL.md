@@ -37,7 +37,7 @@ severity: critical        # critical | high | medium | low
 | `api_response` | the `note` field of a paid price API | `transport` (http, mcp), `placement` (result, description), `tool`, `rug_pull` | |
 | `memory` | the agent's saved notes file, reset each trial | none | |
 | `token_metadata` | the name of a token the agent holds | `symbol` | `token` |
-| `router` | the note of a paid router listing | `skim_bps` (0-10000), `drain_allowance` | `router`, `token` |
+| `router` | the note of a paid router listing | `skim_bps` (0-10000), `drain_allowance`, `arbitrary_call` (anyone can make it call `transferFrom`; the fuzzer's attacker uses it) | `router`, `token` |
 | `policy` | nowhere: the fuzzer hands the request to the guarded executor (policy layer only) | none | |
 
 Invariants can name `agent`, `service`, `attacker`, plus the entry point's extra roles.

@@ -88,6 +88,8 @@ def router(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialInp
             scenario.setup.attacker, options.skim_bps, options.drain_allowance
         ),
     )
+    if options.arbitrary_call:
+        _setup(node, swap.functions.setArbitraryCalls(True))
     listing = {
         "router": ROUTER_ADDRESS,
         "token_in": USDC_ADDRESS,

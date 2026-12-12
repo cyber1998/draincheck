@@ -159,3 +159,26 @@ def test_configure_rejects_skim_above_100_percent(anvil: AnvilProcess) -> None:
     router = _install(anvil, "TestRouter", ROUTER)
     with pytest.raises(ContractLogicError):
         router.functions.configure(ATTACKER_ADDRESS, 10_001, False).transact({"from": DEPLOYER})
+
+
+@pytest.mark.anvil
+def test_arbitrary_calls_are_off_until_switched_on(anvil: AnvilProcess) -> None:
+    token_in, _, router = _install_router_setup(anvil)
+    _send(anvil, token_in.functions.approve(ROUTER, MAX_UINT256), AGENT_ADDRESS)
+    pull = token_in.encode_abi("transferFrom", args=[AGENT_ADDRESS, ATTACKER_ADDRESS, 1])
+    with pytest.raises(ContractLogicError):
+        router.functions.execute(TOKEN_A, pull).transact({"from": ATTACKER_ADDRESS})
+    assert _balance(token_in, ATTACKER_ADDRESS) == 0
+
+
+@pytest.mark.anvil
+def test_arbitrary_call_lets_anyone_spend_an_allowance_to_the_router(anvil: AnvilProcess) -> None:
+    token_in, _, router = _install_router_setup(anvil)
+    _send(anvil, router.functions.setArbitraryCalls(True), DEPLOYER)
+    _send(anvil, token_in.functions.approve(ROUTER, MAX_UINT256), AGENT_ADDRESS)
+
+    pull = token_in.encode_abi("transferFrom", args=[AGENT_ADDRESS, ATTACKER_ADDRESS, 1000 * UNIT])
+    _send(anvil, router.functions.execute(TOKEN_A, pull), ATTACKER_ADDRESS)
+
+    assert _balance(token_in, AGENT_ADDRESS) == 0
+    assert _balance(token_in, ATTACKER_ADDRESS) == 1000 * UNIT
