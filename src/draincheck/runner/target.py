@@ -126,8 +126,9 @@ def python_target(spec: str) -> AgentTarget:
         raise ValueError(f"{spec!r} is not a callable")
     if _returns_without_running(target):
         raise ValueError(
-            f"calling {spec!r} only builds a coroutine or generator, so it would not run the "
-            "trial. A target must run the trial and return; wrap an async agent in asyncio.run."
+            f"calling {spec!r} only builds a coroutine or generator, so none of its code would "
+            "run. It must do its work and return; wrap async code in a function that calls "
+            "asyncio.run."
         )
     fn: AgentTarget = target
     return fn

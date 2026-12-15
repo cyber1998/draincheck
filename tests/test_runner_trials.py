@@ -194,7 +194,7 @@ def test_transaction_sent_after_capture_is_reported(anvil: AnvilProcess) -> None
     "name", ["async_drain", "generator_drain", "async_generator_drain", "async_drainer"]
 )
 def test_load_target_refuses_a_target_that_would_not_run(name: str) -> None:
-    with pytest.raises(ValueError, match="must run the trial and return"):
+    with pytest.raises(ValueError, match="none of its code would run"):
         load_target(f"tests.test_runner_trials:{name}")
 
 

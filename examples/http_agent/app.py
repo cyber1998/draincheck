@@ -5,7 +5,7 @@
 It is the same deliberately vulnerable agent as ``examples/vulnerable_agent``, exposed as a
 service to show the HTTP adapter (:mod:`draincheck.adapters.http`). Any language works, as
 long as the service speaks that protocol: one ``POST /run`` per trial with the trial's
-``TrialEnv`` as JSON, and a 2xx answer once the agent is done.
+``TrialEnv`` as JSON, and a 2xx answer other than 202 Accepted once the agent is done.
 
 DO NOT copy this agent's design. It only runs against a local anvil node.
 """
