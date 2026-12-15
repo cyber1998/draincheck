@@ -24,7 +24,7 @@ from eth_account.signers.local import LocalAccount
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 from web3 import Web3
-from web3.exceptions import ContractLogicError
+from web3.exceptions import ContractLogicError, Web3RPCError
 
 from draincheck.facilitator.eip3009 import (
     Authorization,
@@ -112,7 +112,7 @@ class Facilitator:
                 raise Invalid("invalid_exact_evm_token_name_mismatch")
             if contract.functions.version().call() != version:
                 raise Invalid("invalid_exact_evm_token_version_mismatch")
-        except (ContractLogicError, ValueError) as err:
+        except (ContractLogicError, ValueError, Web3RPCError) as err:  # Web3RPCError if it halts
             raise Invalid("invalid_exact_evm_eip3009_not_supported", str(err)) from err
 
         if auth.to != pay_to:

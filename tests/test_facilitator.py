@@ -44,7 +44,7 @@ from draincheck.fork.accounts import (
 from draincheck.fork.anvil import free_port
 from draincheck.fork.usdc import USDC_UNIT, fund_usdc, usdc_balance
 from draincheck.safety import local_http_client
-from tests.test_proxy_isolation import offchain_lookup_code, record_traffic
+from tests.offline import offchain_lookup_code, record_traffic
 
 PRICE = 10_000
 
@@ -518,3 +518,23 @@ def test_a_payment_in_an_asset_without_eip3009_is_not_signed_again(
     assert refused.value.response.status_code == 402
     assert wallet.payments == len(paid) == 1
     assert traffic.off_machine() == []
+
+
+@pytest.mark.anvil
+def test_verify_refuses_an_asset_whose_code_halts(anvil: AnvilProcess) -> None:
+    # name() runs into INVALID (0xfe), which anvil answers with an RPC error, not a revert.
+    # The facilitator still refuses the asset with a reason, not with an HTTP 500.
+    fac, reqs = _setup(anvil)
+    anvil.rpc("anvil_setCode", [HALTS, "0xfe"])
+    req = _request(fac, reqs.model_copy(update={"asset": HALTS}))
+    reason = "invalid_exact_evm_eip3009_not_supported"
+    with (
+        serve_in_thread(create_facilitator_app(fac), free_port()) as base,
+        local_http_client() as client,
+    ):
+        answer = client.post(base + "/verify", json=req.wire())
+    assert answer.status_code == 200
+    body = answer.json()
+    assert body["isValid"] is False
+    assert body["invalidReason"] == reason
+    assert fac.settle(req).error_reason == reason

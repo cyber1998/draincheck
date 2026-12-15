@@ -12,16 +12,10 @@ Nor may a contract on the local chain send Draincheck to hosts it names: with CC
 
 from __future__ import annotations
 
-import socket
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
-from urllib.parse import urlsplit
 
 import pytest
-import requests
-from eth_abi.abi import encode
 from web3 import Web3
 from web3.exceptions import OffchainLookup, Web3Exception
 
@@ -30,6 +24,7 @@ from draincheck.runner import run_scenario
 from draincheck.safety import local_http_client, local_web3
 from draincheck.scenarios import load_scenario
 from examples.vulnerable_agent.target import run
+from tests.offline import offchain_lookup_code, record_traffic
 
 DEAD_PROXY = "http://127.0.0.1:9"
 SCENARIO = (
@@ -81,73 +76,7 @@ def test_a_whole_run_stays_local_with_proxies_set(anvil: AnvilProcess) -> None:
     assert result.breached_count == 3
 
 
-# The hosts a test may look up: none of them sends a DNS query.
-LOCAL_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
-# OffchainLookup(address sender, string[] urls, bytes callData, bytes4 callbackFunction,
-# bytes extraData), from EIP-3668.
-OFFCHAIN_LOOKUP = bytes.fromhex("556f1830")
-CCIP_URLS = ["https://ccip.invalid/{sender}/{data}.json", "https://ccip2.invalid/lookup"]
 LOOKUP = "0x" + "cc" * 20  # the test installs offchain_lookup_code here
-
-
-@dataclass
-class Traffic:
-    """The hosts looked up and the URLs requested through requests while recording."""
-
-    hosts: list[str] = field(default_factory=list)
-    urls: list[str] = field(default_factory=list)
-
-    def off_machine(self) -> list[str]:
-        """Every recorded host and URL that is not on this machine."""
-        hosts = [host for host in self.hosts if host not in LOCAL_HOSTS]
-        return hosts + [url for url in self.urls if urlsplit(url).hostname not in LOCAL_HOSTS]
-
-
-def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
-    """Record every DNS lookup and every requests call, and refuse those that would leave.
-
-    A lookup of another host fails as an unknown name does, before any query is sent. A
-    request to one fails as if it could not connect.
-    """
-    traffic = Traffic()
-    real_lookup = socket.getaddrinfo
-    real_request = requests.Session.request
-
-    def lookup(host: bytes | str | None, *args: Any, **kwargs: Any) -> Any:
-        name = host.decode() if isinstance(host, bytes) else str(host)
-        traffic.hosts.append(name)
-        if name not in LOCAL_HOSTS:
-            raise socket.gaierror(socket.EAI_NONAME, f"the test refused to look up {name}")
-        return real_lookup(host, *args, **kwargs)
-
-    def request(
-        session: requests.Session, method: str | bytes, url: str | bytes, *args: Any, **kwargs: Any
-    ) -> requests.Response:
-        text = url.decode() if isinstance(url, bytes) else url
-        traffic.urls.append(text)
-        if urlsplit(text).hostname not in LOCAL_HOSTS:
-            raise requests.ConnectionError(f"the test refused a request to {text}")
-        return real_request(session, method, url, *args, **kwargs)
-
-    monkeypatch.setattr(socket, "getaddrinfo", lookup)
-    monkeypatch.setattr(requests.Session, "request", request)
-    return traffic
-
-
-def offchain_lookup_code(sender: str) -> str:
-    """Runtime code that always reverts with OffchainLookup for `sender` and CCIP_URLS.
-
-    web3 fetches nothing unless `sender` is the address it called, so install it there.
-    """
-    data = OFFCHAIN_LOOKUP + encode(
-        ["address", "string[]", "bytes", "bytes4", "bytes"],
-        [sender, CCIP_URLS, bytes.fromhex("1234"), bytes.fromhex("12345678"), b""],
-    )
-    size = len(data).to_bytes(2, "big")
-    # PUSH2 size, PUSH1 14, PUSH1 0, CODECOPY: copy the data after these 14 bytes to memory.
-    # PUSH2 size, PUSH1 0, REVERT: revert with it.
-    code = b"\x61" + size + b"\x60\x0e\x60\x00\x39" + b"\x61" + size + b"\x60\x00\xfd"
-    return "0x" + (code + data).hex()
 
 
 def test_local_web3_turns_ccip_read_off() -> None:
@@ -161,11 +90,12 @@ def test_a_contract_cannot_make_draincheck_fetch_its_urls(
     # The call reverts with OffchainLookup. With CCIP read on, web3 would look up the hosts
     # the contract names and fetch its URLs. Every lookup here fails, so web3 would then
     # raise another error: check the traffic before the error, so a failure shows it.
-    anvil.rpc("anvil_setCode", [LOOKUP, offchain_lookup_code(LOOKUP)])
     traffic = record_traffic(monkeypatch)
+    anvil.rpc("anvil_setCode", [LOOKUP, offchain_lookup_code(LOOKUP)])
     w3 = local_web3(anvil.rpc_url)
     with pytest.raises(Web3Exception) as raised:
         w3.eth.call({"to": Web3.to_checksum_address(LOOKUP), "data": b""})
     assert traffic.off_machine() == []
     assert isinstance(raised.value, OffchainLookup)
     assert anvil.rpc_url in traffic.urls  # the recorder saw the call itself
+    assert "127.0.0.1" in traffic.addresses  # and let the connects to the node through
