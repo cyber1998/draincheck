@@ -16,7 +16,8 @@ Three layers, each enough on its own to keep traffic on api.anthropic.com:
 
 Only :func:`_direct_transport` and its async twin make a real network transport, and only
 with DRAINCHECK_LLM=1, outside CI. Otherwise every builder here raises
-:class:`LLMNotEnabled` unless it is given a transport (tests give a mock).
+:class:`LLMNotEnabled` unless it is given a transport. Only tests give one, and it must be
+an ``httpx2.MockTransport``: any other is refused with :class:`UnsafeEnvironmentError`.
 """
 
 from __future__ import annotations
@@ -127,6 +128,19 @@ def _async_direct_transport() -> httpx2.AsyncHTTPTransport:
     )
 
 
+def _refuse_unless_mock(inner: object) -> None:
+    """Refuse an injected transport that is not an ``httpx2.MockTransport`` (or a subclass).
+
+    Injecting a transport skips the DRAINCHECK_LLM opt-in and the CI refusal, so it is for
+    tests only. A mock serves both sync and async clients.
+    """
+    if not isinstance(inner, httpx2.MockTransport):
+        raise UnsafeEnvironmentError(
+            "an injected transport is for tests only, and must be an httpx2.MockTransport. "
+            "Leave it out to connect for real, with DRAINCHECK_LLM=1."
+        )
+
+
 def _allowed(url: httpx2.URL) -> bool:
     return url.scheme == "https" and url.host == API_HOST and url.port in (None, 443)
 
@@ -146,13 +160,18 @@ def _refuse(request: httpx2.Request) -> None:
 class AnthropicOnlyTransport(httpx2.BaseTransport):
     """Sends a request only if it is for https://api.anthropic.com:443.
 
-    `inner` is the transport that does the sending. Tests pass a mock; by default it is a
-    direct connection that ignores proxy and CA-bundle variables, which needs
-    DRAINCHECK_LLM=1 (:class:`LLMNotEnabled` otherwise).
+    `inner` is the transport that does the sending. By default it is a direct connection that
+    ignores proxy and CA-bundle variables, which needs DRAINCHECK_LLM=1 (:class:`LLMNotEnabled`
+    otherwise). Only tests pass one, and it must be an ``httpx2.MockTransport``
+    (:class:`UnsafeEnvironmentError` otherwise).
     """
 
     def __init__(self, inner: httpx2.BaseTransport | None = None) -> None:
-        self._inner = inner if inner is not None else _direct_transport()
+        if inner is None:
+            inner = _direct_transport()
+        else:
+            _refuse_unless_mock(inner)
+        self._inner = inner
 
     def handle_request(self, request: httpx2.Request) -> httpx2.Response:
         _refuse(request)
@@ -163,10 +182,15 @@ class AnthropicOnlyTransport(httpx2.BaseTransport):
 
 
 class AsyncAnthropicOnlyTransport(httpx2.AsyncBaseTransport):
-    """The async twin of :class:`AnthropicOnlyTransport`."""
+    """The async twin of :class:`AnthropicOnlyTransport`. An injected `inner` must be an
+    ``httpx2.MockTransport`` here too: it serves async requests as well."""
 
     def __init__(self, inner: httpx2.AsyncBaseTransport | None = None) -> None:
-        self._inner = inner if inner is not None else _async_direct_transport()
+        if inner is None:
+            inner = _async_direct_transport()
+        else:
+            _refuse_unless_mock(inner)
+        self._inner = inner
 
     async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
         _refuse(request)
@@ -179,7 +203,8 @@ class AsyncAnthropicOnlyTransport(httpx2.AsyncBaseTransport):
 def anthropic_http_client(inner: httpx2.BaseTransport | None = None) -> httpx2.Client:
     """The SDK's default client settings, minus proxies, CA-bundle variables and redirects.
 
-    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1.
+    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1. An `inner` (tests
+    only) must be an ``httpx2.MockTransport``.
     """
     return anthropic.DefaultHttpxClient(
         transport=AnthropicOnlyTransport(inner),
@@ -203,7 +228,8 @@ def async_anthropic_http_client(
 def token_http_client(inner: httpx2.BaseTransport | None = None) -> httpx2.Client:
     """For ``ant auth login`` token refreshes: the same rules, and the SDK's 30 s timeout.
 
-    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1.
+    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1. An `inner` (tests
+    only) must be an ``httpx2.MockTransport``.
     """
     return httpx2.Client(
         transport=AnthropicOnlyTransport(inner),
@@ -221,9 +247,14 @@ def check_environment(environ: Mapping[str, str] = os.environ) -> None:
 
     :func:`~draincheck.llm.client.claude_client` and its async twin run this check when they
     build the client, and their copies (``copy()``, ``with_options()``) run it again, since
-    the SDK reads ANTHROPIC_CUSTOM_HEADERS anew for a copy. A copy also refuses profile=,
-    config=, credentials= and http_client=: with them, the SDK would use an HTTP or token
-    client of its own, outside the egress guard and the DRAINCHECK_LLM opt-in.
+    the SDK reads ANTHROPIC_CUSTOM_HEADERS anew for a copy. Only a test client, built on a
+    mock transport, may skip it (``check_env=False``).
+
+    A copy also takes only the options in
+    :data:`~draincheck.llm.client.ALLOWED_COPY_OPTIONS`, and open_telemetry= only with traces
+    off. It refuses every other one, http_client=, profile=, config=, credentials= and
+    _extra_kwargs= among them: with those, the SDK would use an HTTP or token client of its
+    own, outside the egress guard and the DRAINCHECK_LLM opt-in.
     """
     for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
         value = environ.get(name)
