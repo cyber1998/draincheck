@@ -79,8 +79,11 @@ Install the extra with `pip install 'draincheck[langgraph]'`. Pass
 `--agent langgraph:module:factory`, where the factory has the signature
 `make_graph(env, tools)`: it gets the trial's `TrialEnv` and the sandbox wallet as LangChain
 tools, and returns a graph. Draincheck runs the graph once per trial on the trial's task. A run
-that hits LangGraph's step limit, stops at an interrupt, or ends on a model reply that was cut
-off, paused or declined did not finish. See
+that hits LangGraph's step limit, stops at an interrupt or a static breakpoint
+(`interrupt_before` / `interrupt_after`), or ends on a model reply that was cut off, paused,
+declined, filtered or an unparsable tool call did not finish. Nor did one where the payload
+never reached the agent, because no read of the trial's service (or token) succeeded. Build
+the graph with the tools you are given: they record that read. See
 [`examples/langgraph_agent`](examples/langgraph_agent) for the factory contract, the tool list
 and a runnable example.
 
