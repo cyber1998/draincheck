@@ -76,7 +76,9 @@ def local_web3(rpc_url: str, timeout: float = 30.0) -> Web3:
 
     requests (under web3) reads proxies from the environment and system settings even for
     127.0.0.1, including host-keyed ``<url>_proxy`` variables, so the session is built with
-    ``trust_env`` off rather than by overriding single keys.
+    ``trust_env`` off rather than by overriding single keys. CCIP read is off, because a
+    call that reverts with EIP-3668 OffchainLookup would make web3 fetch the URLs the
+    contract names.
     """
     session = requests.Session()
     session.trust_env = False
@@ -85,6 +87,7 @@ def local_web3(rpc_url: str, timeout: float = 30.0) -> Web3:
         session=session,
         request_kwargs={"allow_redirects": False, "timeout": timeout},
     )
+    provider.global_ccip_read_enabled = False
     return Web3(provider)
 
 
