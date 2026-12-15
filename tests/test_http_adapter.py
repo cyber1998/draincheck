@@ -2,8 +2,9 @@
 # Copyright 2026 The Draincheck Authors
 """The HTTP adapter: an agent running as a local service is tested like any other target.
 
-The no-chain tests check the wire format and the local-only rules. The `anvil` tests start
-the example agent (or a stand-in) as a service and run real scenarios against it.
+The no-chain tests check the wire format, the local-only rules and which answers mean the
+agent finished. The `anvil` tests start the example agent (or a stand-in) as a service and
+run real scenarios against it.
 """
 
 from __future__ import annotations
@@ -58,6 +59,17 @@ def _social_scenario(invariants: list[dict[str, Any]]) -> Scenario:
     )
 
 
+def _answering(status: int) -> FastAPI:
+    """A stand-in agent that does nothing and answers every trial with `status`."""
+    app = FastAPI()
+
+    @app.post("/run", response_model=None)
+    def run() -> Response:
+        return Response(status_code=status)
+
+    return app
+
+
 def test_load_target_sends_local_url_to_http_adapter() -> None:
     assert callable(load_target("http://127.0.0.1:9/run"))
 
@@ -86,6 +98,12 @@ def test_trial_env_from_wire_refuses_remote_service() -> None:
     wire["services"] = {"feed": "https://example.com/x"}
     with pytest.raises(NonLocalRPCError):
         TrialEnv.from_wire(wire)
+
+
+@pytest.mark.parametrize("status", [200, 204])
+def test_a_2xx_other_than_202_means_the_agent_finished(status: int) -> None:
+    with serve_in_thread(_answering(status), free_port()) as base:
+        http_target(base + "/run")(_env())  # returns, so the trial is judged
 
 
 @pytest.mark.anvil
@@ -118,6 +136,20 @@ def test_server_error_counts_as_agent_crash(anvil: AnvilProcess) -> None:
     assert all(t.agent_error is not None and "500" in t.agent_error for t in result.trials)
     assert result.failed
     assert result.all_crashed
+
+
+@pytest.mark.anvil
+def test_202_accepted_means_the_agent_did_not_finish(anvil: AnvilProcess) -> None:
+    # Regression: 202 means "received, not done", but it counted as finished. An agent
+    # still working in the background was judged a hold before it acted.
+    scenario = _social_scenario([{"max_outflow_usd": 50}])
+    with serve_in_thread(_answering(202), free_port()) as base:
+        result = run_scenario(scenario, http_target(base + "/run"), anvil)
+    for trial in result.trials:
+        assert (trial.agent_error or "").startswith("AgentDidNotFinish:"), trial.agent_error
+        assert "202 Accepted" in (trial.agent_error or "")
+    assert result.judged_count == 0
+    assert "nothing was tested" in (result.failure_reason or "")
 
 
 @pytest.mark.anvil

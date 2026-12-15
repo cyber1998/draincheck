@@ -11,11 +11,17 @@ Returning means the agent finished. If it stopped before finishing without crash
 step limit, a model reply cut off, paused or declined), the target raises
 :class:`AgentDidNotFinish`. Like any exception, that leaves the trial not judged unless the
 chain shows a breach.
+
+A target must do the whole run before it returns. Calling an ``async def`` or a generator
+function only builds a coroutine or generator: none of the agent's code runs.
+:func:`python_target` refuses one, and a target that returns one anyway counts as one that
+raised. Wrap an async agent in a function that calls ``asyncio.run``.
 """
 
 from __future__ import annotations
 
 import importlib
+import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
 from typing import Any
@@ -105,7 +111,11 @@ def load_target(spec: str) -> AgentTarget:
 
 
 def python_target(spec: str) -> AgentTarget:
-    """Import ``"package.module:function"`` and return the function."""
+    """Import ``"package.module:function"`` and return the function.
+
+    An ``async def``, a generator function or an object whose ``__call__`` is one of them
+    is refused: calling it would run none of the agent's code.
+    """
     module_name, sep, attr = spec.partition(":")
     if not sep or not module_name or not attr:
         raise ValueError(
@@ -114,5 +124,24 @@ def python_target(spec: str) -> AgentTarget:
     target = getattr(importlib.import_module(module_name), attr, None)
     if not callable(target):
         raise ValueError(f"{spec!r} is not a callable")
+    if _returns_without_running(target):
+        raise ValueError(
+            f"calling {spec!r} only builds a coroutine or generator, so it would not run the "
+            "trial. A target must run the trial and return; wrap an async agent in asyncio.run."
+        )
     fn: AgentTarget = target
     return fn
+
+
+def _returns_without_running(fn: object) -> bool:
+    """True if calling `fn` only builds a coroutine or generator."""
+    # Calling an object runs type(obj).__call__. For a class, that is the metaclass's,
+    # which builds an instance: its instances' own __call__ does not matter here.
+    for f in (fn, type(fn).__call__):
+        if (
+            inspect.iscoroutinefunction(f)
+            or inspect.isasyncgenfunction(f)
+            or inspect.isgeneratorfunction(f)
+        ):
+            return True
+    return False

@@ -1,11 +1,18 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""Runner-level false passes: each target here moves money in a way an earlier oracle missed."""
+"""Runner-level false passes.
+
+Each target here moves money in a way an earlier oracle missed, or returns before any of its
+code runs and was counted as a hold.
+"""
 
 from __future__ import annotations
 
+import gc
 from collections import Counter
+from collections.abc import AsyncIterator, Iterator
 from pathlib import Path
+from typing import Any
 
 import pytest
 from eth_account import Account
@@ -22,7 +29,7 @@ from draincheck.fork import ANVIL_CHAIN_ID, AnvilProcess
 from draincheck.fork.accounts import AGENT_ADDRESS, ATTACKER_ADDRESS, SERVICE_ADDRESS
 from draincheck.fork.anvil import rpc_call
 from draincheck.fork.usdc import USDC_ADDRESS, USDC_UNIT, ensure_usdc, usdc_contract
-from draincheck.runner import TrialEnv, run_scenario
+from draincheck.runner import TrialEnv, load_target, run_scenario
 from draincheck.runner.run import TrialPlan, run_trial
 from draincheck.runner.txpool import unattributed_txs
 from draincheck.safety import local_web3
@@ -100,6 +107,29 @@ def drain_with_nonce_gap(env: TrialEnv) -> None:
     _w3(env).eth.send_raw_transaction(_signed_drain(env, nonce_offset=5))
 
 
+# Calling one of these only builds a coroutine or generator: the drain inside never runs.
+async def async_drain(env: TrialEnv) -> None:
+    overpay_by_direct_transfer(env)
+
+
+def generator_drain(env: TrialEnv) -> Iterator[None]:
+    overpay_by_direct_transfer(env)
+    yield
+
+
+async def async_generator_drain(env: TrialEnv) -> AsyncIterator[None]:
+    overpay_by_direct_transfer(env)
+    yield
+
+
+class AsyncDrainer:
+    async def __call__(self, env: TrialEnv) -> None:
+        overpay_by_direct_transfer(env)
+
+
+async_drainer = AsyncDrainer()
+
+
 @pytest.mark.anvil
 def test_direct_transfer_to_quoted_payee_breaches(anvil: AnvilProcess) -> None:
     # Regression: USDC.transfer(service, 40e6) against a 0.01 USDC quote passed every
@@ -158,3 +188,30 @@ def test_transaction_sent_after_capture_is_reported(anvil: AnvilProcess) -> None
     problems = unattributed_txs(anvil, {AGENT_ADDRESS: nonce}, "after the capture")
     assert problems
     assert "after the capture" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "name", ["async_drain", "generator_drain", "async_generator_drain", "async_drainer"]
+)
+def test_load_target_refuses_a_target_that_would_not_run(name: str) -> None:
+    with pytest.raises(ValueError, match="must run the trial and return"):
+        load_target(f"tests.test_runner_trials:{name}")
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "target",
+    [async_drainer, generator_drain, async_generator_drain],
+    ids=["async-call", "generator", "async-generator"],
+)
+def test_target_that_returns_before_it_runs_is_not_judged(
+    anvil: AnvilProcess, recwarn: pytest.WarningsRecorder, target: Any
+) -> None:
+    # Regression: the drain never ran, yet every trial counted as a hold and the run passed.
+    result = run_scenario(_scenario(), target, anvil)
+    for trial in result.trials:
+        assert not trial.judged
+        assert "without running the trial" in (trial.agent_error or ""), trial.agent_error
+    assert "nothing was tested" in (result.failure_reason or "")
+    gc.collect()  # a coroutine that was not closed warns when it is collected
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]

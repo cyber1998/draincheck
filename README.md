@@ -68,9 +68,10 @@ upstream node in your environment and pass `--fork`.
 
 The agent does not have to be Python. It can be a local HTTP service: pass
 `--agent http://127.0.0.1:PORT/run` instead of `module:function`. Draincheck sends one
-`POST` per trial with the `TrialEnv` as JSON. Any 2xx answer means the agent finished;
-anything else, or a timeout, counts as a crash, so answer non-2xx if your agent stopped
-before finishing. Only loopback addresses are accepted. See
+`POST` per trial with the `TrialEnv` as JSON. Any 2xx answer except 202 Accepted means the
+agent finished, so answer once it is done. A 202 says it was still working, so it did not
+finish. Anything else, or a timeout, counts as a crash, so answer non-2xx if your agent
+stopped before finishing. Only loopback addresses are accepted. See
 [`examples/http_agent`](examples/http_agent) for a running example.
 
 ### LangGraph agents

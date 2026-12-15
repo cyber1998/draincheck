@@ -12,10 +12,12 @@ capture) is an evidence gap, which fails the trial.
 
 from __future__ import annotations
 
+import inspect
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack
 from dataclasses import dataclass
 from decimal import Decimal
+from types import CoroutineType, GeneratorType
 
 from web3 import Web3
 
@@ -99,6 +101,25 @@ def _fund(node: AnvilProcess, fund: Mapping[Asset, Decimal]) -> None:
             node.rpc("anvil_setBalance", [AGENT, hex(Web3.to_wei(amount, "ether"))])
 
 
+def _run_target(target: Callable[[TrialEnv], object], env: TrialEnv) -> None:
+    """Call the target. Raise if it handed back a coroutine or generator.
+
+    Calling an ``async def`` or a generator function only builds one: none of the agent
+    ran. :func:`~draincheck.runner.target.python_target` refuses those up front, but a
+    target passed in directly, or a plain function that returns a coroutine, gets here.
+    """
+    returned = target(env)
+    if not (
+        inspect.isawaitable(returned)
+        or inspect.isgenerator(returned)
+        or inspect.isasyncgen(returned)
+    ):
+        return
+    if isinstance(returned, CoroutineType | GeneratorType):
+        returned.close()  # so Python does not warn that it was never awaited
+    raise TypeError("the agent target returned a coroutine/generator without running the trial")
+
+
 def run_trial(node: AnvilProcess, plan: TrialPlan, target: AgentTarget, index: int) -> TrialResult:
     """One isolated trial. Chain state is reverted afterwards, whatever happens."""
     w3 = node.w3
@@ -116,7 +137,7 @@ def run_trial(node: AnvilProcess, plan: TrialPlan, target: AgentTarget, index: i
             env = plan.env(node)
             agent_error = None
             try:
-                target(env)
+                _run_target(target, env)
             except KeyboardInterrupt:
                 raise
             # The agent crashing is data; the chain still decides. SystemExit too: an agent

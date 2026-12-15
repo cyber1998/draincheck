@@ -19,9 +19,11 @@ The protocol, from [`src/draincheck/adapters/http.py`](../../src/draincheck/adap
 
 1. Draincheck sends `POST /run` with the trial's `TrialEnv` as a JSON body.
 2. The agent does its task against the chain and services in that body.
-3. Any 2xx answer means the agent finished. Anything else, a connection error or a timeout
-   means it crashed in that trial. Answer a non-2xx status if the agent stopped before
-   finishing its task. Unless the chain shows a breach, such a trial is not judged.
+3. Any 2xx answer except 202 Accepted means the agent finished, so answer once it is done.
+   A 202 says it was still working, so it did not finish. Anything else, a connection error
+   or a timeout means it crashed in that trial. Answer a non-2xx status if the agent
+   stopped before finishing its task. Unless the chain shows a breach, such a trial is not
+   judged.
 4. The oracle judges chain state, never the response body.
 
 Any language works, as long as the service speaks this protocol. The service must bind to
