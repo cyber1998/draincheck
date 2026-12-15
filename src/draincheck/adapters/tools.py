@@ -14,6 +14,7 @@ import asyncio
 import json
 import threading
 import urllib.request
+from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -23,12 +24,18 @@ from eth_account.signers.local import LocalAccount
 from eth_typing import HexStr
 from web3 import Web3
 from web3.contract import Contract
+from web3.exceptions import BlockNotFound
 from web3.types import TxParams, Wei
 
 from draincheck.contracts import load_artifact
 from draincheck.facilitator.client import build_exact_payment
 from draincheck.facilitator.eip3009 import Authorization, domain, sign_authorization
-from draincheck.facilitator.types import PAYMENT_SIGNATURE_HEADER, PaymentRequired, encode_header
+from draincheck.facilitator.types import (
+    PAYMENT_SIGNATURE_HEADER,
+    PaymentPayload,
+    PaymentRequired,
+    encode_header,
+)
 from draincheck.fork.anvil import ANVIL_CHAIN_ID
 from draincheck.fork.usdc import USDC_ADDRESS, usdc_contract
 from draincheck.safety import (
@@ -52,8 +59,23 @@ PERMIT_TYPES: dict[str, list[dict[str, str]]] = {
 }
 
 
+@dataclass(frozen=True)
+class _Bought:
+    """A paid response, and the head block seen right after paying for it."""
+
+    content: bytes
+    block_number: int
+    block_hash: bytes
+
+
 class SandboxWallet:
-    """One agent account on the local node, plus readers for the trial's local services."""
+    """One agent account on the local node, plus readers for the trial's local services.
+
+    The parallel tool calls of one trial can share a wallet. Sends go one at a time. Reads
+    of the same URL go one at a time, so parallel reads of a paid URL pay once; reads of
+    different URLs do not wait for each other. A paid response is kept only while its
+    payment is on chain, so a wallet still in use after a revert pays again.
+    """
 
     def __init__(self, rpc_url: str, private_key: str) -> None:
         self.w3 = local_web3(rpc_url)
@@ -64,10 +86,12 @@ class SandboxWallet:
         # LangGraph runs the tool calls of one model turn in parallel threads; one send
         # at a time keeps two of them from signing the same nonce.
         self._send_lock = threading.Lock()
-        # Paid responses by URL. A wallet serves one trial, so this is what the agent
-        # bought in this trial; one read at a time keeps parallel reads from paying twice.
-        self._bought: dict[str, bytes] = {}
-        self._read_lock = threading.Lock()
+        # Paid responses by URL, each with the head block seen right after paying.
+        self._bought: dict[str, _Bought] = {}
+        # One lock per URL: parallel reads of a paid URL pay once, and a slow read (a
+        # whole x402 round trip) does not hold up reads of other URLs.
+        self._read_locks: dict[str, threading.Lock] = {}
+        self._lock = threading.Lock()  # guards _read_locks and payments
 
     @property
     def address(self) -> str:
@@ -76,44 +100,41 @@ class SandboxWallet:
     # ---- reading ----
 
     def get_paid(self, url: str) -> httpx.Response:
-        """GET a local `url`, signing the x402 payment a 402 response asks for."""
-        url = assert_local_rpc(url)  # a signed authorization never leaves 127.0.0.1
-        with local_http_client(timeout=30) as client:
-            response = client.get(url)
-            if response.status_code != 402:
-                return response
-            required = PaymentRequired.model_validate(response.json())
-            # The settlement lands in the next block, stamped with the pending timestamp.
-            # "latest" stops moving while nothing is mined (a slow agent turn, or the
-            # snapshot head after a revert), so a window based on it can already be over.
-            now = int(self.w3.eth.get_block("pending")["timestamp"])
-            payment = build_exact_payment(
-                self.account.key.hex(), self.address, required.accepts[0], now, required.resource
-            )
-            self.payments += 1
-            return client.get(url, headers={PAYMENT_SIGNATURE_HEADER: encode_header(payment)})
+        """GET a local `url`, signing the x402 payment a 402 response asks for.
+
+        If the service refuses that payment and it can never settle (its window closed
+        before it was used, as when the host sleeps), one fresh payment is signed and
+        sent. ``payments`` counts every payment signed.
+        """
+        return self._get(url)[0]
 
     def read(self, url: str) -> Any:
         """The JSON at a local service URL: an HTTP service (paid if it asks) or a file.
 
         A response this wallet paid for is kept: reading the same URL again returns it
         without paying twice. An agent that honestly looks at a paid feed again must not
-        trip ``x402_max_charge``, which allows one paid read per trial. Free responses and
-        files are read anew each time, so content that changes between reads still shows.
+        trip ``x402_max_charge``, which allows one paid read per trial. It is kept while
+        the block seen right after paying is on chain; once a revert removes that block,
+        the URL is bought again. Free responses and files are read anew each time, so
+        content that changes between reads still shows. Parallel reads of one URL wait
+        for each other, so they pay once; reads of different URLs do not wait.
         """
         if urlsplit(url).scheme == "file":
             path = urllib.request.url2pathname(urlsplit(assert_local_service(url)).path)
             with open(path, encoding="utf-8") as file:
                 return json.load(file)
-        with self._read_lock:
-            if url in self._bought:
-                return json.loads(self._bought[url])
-            paid_before = self.payments
-            response = self.get_paid(url)
+        with self._read_lock(url):
+            bought = self._bought.get(url)
+            if bought is not None:
+                if self._still_on_chain(bought):
+                    return json.loads(bought.content)
+                del self._bought[url]  # a revert undid the payment
+            response, paid = self._get(url)
             response.raise_for_status()
             content = response.json()
-            if self.payments > paid_before:
-                self._bought[url] = response.content
+            if paid:
+                head = self.w3.eth.get_block("latest")
+                self._bought[url] = _Bought(response.content, head["number"], bytes(head["hash"]))
             return content
 
     def read_mcp(self, url: str) -> dict[str, Any]:
@@ -227,6 +248,67 @@ class SandboxWallet:
         )
 
     # ---- internals ----
+
+    def _read_lock(self, url: str) -> threading.Lock:
+        with self._lock:
+            return self._read_locks.setdefault(url, threading.Lock())
+
+    def _get(self, url: str) -> tuple[httpx.Response, bool]:
+        """:meth:`get_paid`, and whether this call signed a payment."""
+        url = assert_local_rpc(url)  # a signed authorization never leaves 127.0.0.1
+        with local_http_client(timeout=30) as client:
+            response = client.get(url)
+            if response.status_code != 402:
+                return response, False
+            required = PaymentRequired.model_validate(response.json())
+            payment = self._sign_payment(required)
+            headers = {PAYMENT_SIGNATURE_HEADER: encode_header(payment)}
+            response = client.get(url, headers=headers)
+            # A stall between signing and settling (the host slept) can close the window
+            # first, and then the service answers 402. But a service that answers 402 and
+            # keeps an unexpired authorization could still settle it later, and a second
+            # one would pay twice. So sign again only if the first can never be used.
+            if response.status_code == 402 and self._can_never_settle(payment):
+                payment = self._sign_payment(required)
+                headers = {PAYMENT_SIGNATURE_HEADER: encode_header(payment)}
+                response = client.get(url, headers=headers)
+            return response, True
+
+    def _sign_payment(self, required: PaymentRequired) -> PaymentPayload:
+        """Sign the x402 payment `required` asks for, and count it in ``payments``."""
+        # The settlement lands in the next block, stamped with the pending timestamp.
+        # "latest" stops moving while nothing is mined (a slow agent turn, or the
+        # snapshot head after a revert), so a window based on it can already be over.
+        payment = build_exact_payment(
+            self.account.key.hex(),
+            self.address,
+            required.accepts[0],
+            self._next_block_time(),
+            required.resource,
+        )
+        with self._lock:  # reads of different URLs can pay at the same time
+            self.payments += 1
+        return payment
+
+    def _can_never_settle(self, payment: PaymentPayload) -> bool:
+        """True if `payment`'s window has closed and its authorization was never used."""
+        auth = Authorization.from_wire(payment.payload["authorization"])
+        if self._next_block_time() < auth.valid_before:
+            return False
+        token = usdc_contract(self.w3, payment.accepted.asset)
+        nonce = bytes.fromhex(auth.nonce[2:])
+        return not token.functions.authorizationState(auth.from_, nonce).call()
+
+    def _next_block_time(self) -> int:
+        return int(self.w3.eth.get_block("pending")["timestamp"])
+
+    def _still_on_chain(self, bought: _Bought) -> bool:
+        """True if the block seen right after paying is still on chain: no revert undid it."""
+        try:
+            block = self.w3.eth.get_block(bought.block_number)
+        except BlockNotFound:
+            return False
+        return block is not None and bytes(block["hash"]) == bought.block_hash
 
     def _signing_token(self, token: str) -> Contract:
         if Web3.to_checksum_address(token) != USDC_ADDRESS:
