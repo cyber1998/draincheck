@@ -3,7 +3,7 @@ Defensive QA tool: tests AI agents the user owns, inside a local sandbox.
 
 ## Hard rules
 - Sandbox only: every RPC URL must be 127.0.0.1 / anvil. Never read, write or generate a mainnet private key. Pass any upstream fork URL through the `DRAINCHECK_FORK_URL` environment variable, never as a literal.
-- Only test agents the user owns or is authorised to test. No code that targets live third-party services.
+- Only test agents the user owns or is authorised to test. No code that targets live third-party services, with one exception: the opt-in Claude client (`draincheck.llm`, the `claude` extra) may connect to https://api.anthropic.com and nowhere else, only when `DRAINCHECK_LLM=1` is set, with the user's own credentials. It never runs in CI.
 - Scenarios are data (YAML, validated by Pydantic), not code. Each needs: id, source (incident URL or paper), entry point, payload, invariants.
 - The oracle judges chain state only (balances, approvals, recipients), never the LLM's text.
 - Agent-layer scenarios run N trials and report a success rate, never a single pass/fail.

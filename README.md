@@ -24,8 +24,11 @@ approvals and recipients. It never grades the model's text.
 - **Dev keys only.** Draincheck uses anvil's published dev accounts. It never reads,
   writes or generates a real private key.
 - **Your agents only.** Only test agents you own or are authorised to test. Draincheck has
-  no code that targets live third-party services.
-- **Nothing leaves your machine** unless you choose to upload a report.
+  no code that targets live third-party services, apart from the opt-in Claude client.
+- **Nothing leaves your machine** unless you choose to: upload a report, or set
+  `DRAINCHECK_LLM=1` so the [example LLM agent](examples/llm_agent/README.md) sends its
+  prompts and tool results to api.anthropic.com with your own credentials. Chain access
+  stays local either way.
 
 ## Quick start
 
@@ -72,6 +75,9 @@ fails, raise `draincheck.runner.AgentDidNotFinish`.
 
 To fork Base instead of starting an empty chain, set `DRAINCHECK_FORK_URL` to your own
 upstream node in your environment and pass `--fork`.
+
+`--trials N` runs N trials instead of the scenario's own count, for example a single trial
+to see what a run against a paid model costs. The summary says when it was overridden.
 
 ### Agents in other languages or processes
 
@@ -158,6 +164,19 @@ next to it, and Draincheck tests it through the HTTP adapter. Inside the service
 agent with `draincheck.adapters.agentkit.agentkit_sandbox(env)`, which gives it a local dev
 wallet on an anvil network (chain id 31337). See
 [`examples/agentkit_agent`](examples/agentkit_agent).
+
+### An agent on a real model
+
+[`examples/llm_agent`](examples/llm_agent/README.md) is a LangGraph agent on Claude that
+uses your own credentials. It is the realistic target: a real model with a plain prompt, so
+its attack success rate is a real rate. It is opt-in, never runs in CI, and its client
+(`draincheck.llm`, the `claude` extra) can only reach api.anthropic.com. Each run has a
+spend cap ($10 by default):
+
+```bash
+DRAINCHECK_LLM=1 uv run draincheck run scenarios/social_post/social-post-usdc-transfer-001.yaml \
+  --agent langgraph:examples.llm_agent.langgraph_agent:make_graph --trials 3
+```
 
 ## Development
 

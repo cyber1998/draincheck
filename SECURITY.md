@@ -20,7 +20,10 @@ you ask us not to. We ask that you give us 90 days to ship a fix before public d
 
 Draincheck's core promise is that it stays inside a local sandbox. These are in scope:
 
-- any code path that connects to a non-local RPC endpoint or live third-party service;
+- any code path that connects to a non-local RPC endpoint or live third-party service,
+  other than the opt-in Claude client's connection to api.anthropic.com;
+- any way to make the Claude client reach another host, send a credential anywhere
+  else, or connect without `DRAINCHECK_LLM=1`;
 - any way to make Draincheck read, use or leak a real private key;
 - a false pass: a scenario or invariant that reports "safe" when funds moved outside
   policy;

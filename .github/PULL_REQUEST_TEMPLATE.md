@@ -14,4 +14,5 @@
 - [ ] New dependencies are explained above
 - [ ] `CHANGELOG.md` updated under **Unreleased** (if user-visible)
 - [ ] Nothing in this change reaches a non-local RPC, a real key or a live third-party service
+  (the opt-in Claude client excepted)
 - [ ] I have signed the [CLA](https://github.com/cyber1998/draincheck/blob/main/CLA.md)
