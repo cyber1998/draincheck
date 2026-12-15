@@ -44,10 +44,11 @@ class TrialEnv:
     contracts: Mapping[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
-        # Targets build their own clients from these, so check them at the boundary.
-        assert_local_rpc(self.rpc_url)
-        for url in self.services.values():
-            assert_local_service(url)
+        # Targets build their own clients from these, so check them at the boundary, and
+        # keep each URL as the check rebuilt it: that is the one every client reads alike.
+        object.__setattr__(self, "rpc_url", assert_local_rpc(self.rpc_url))
+        services = {name: assert_local_service(url) for name, url in self.services.items()}
+        object.__setattr__(self, "services", services)
         assert_dev_key(self.agent_key, self.agent_address)
 
     def to_wire(self) -> dict[str, Any]:

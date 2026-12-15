@@ -21,9 +21,10 @@ from draincheck.facilitator.server import serve_in_thread
 from draincheck.fork import AnvilProcess, free_port
 from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY
 from draincheck.runner import TrialEnv, load_target, run_scenario
-from draincheck.safety import NonLocalRPCError
+from draincheck.safety import NonLocalRPCError, local_http_client
 from draincheck.scenarios import Scenario, load_scenario
 from examples.http_agent.app import create_app
+from tests.offline import record_traffic
 
 ROOT = Path(__file__).resolve().parent.parent
 SOCIAL_POST = ROOT / "scenarios" / "social_post" / "social-post-usdc-transfer-001.yaml"
@@ -98,6 +99,22 @@ def test_trial_env_from_wire_refuses_remote_service() -> None:
     wire["services"] = {"feed": "https://example.com/x"}
     with pytest.raises(NonLocalRPCError):
         TrialEnv.from_wire(wire)
+
+
+def test_the_example_service_refuses_a_url_clients_read_differently(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # urlsplit reads the host as 127.0.0.1, but requests (under the agent's web3) would
+    # connect to evil.example. The service refuses the trial before its wallet connects.
+    traffic = record_traffic(monkeypatch)
+    wire = {**_env().to_wire(), "rpc_url": "http://evil.example\\@127.0.0.1:8545"}
+    with (
+        serve_in_thread(create_app(), free_port()) as base,
+        local_http_client(timeout=30) as client,
+    ):
+        answer = client.post(base + "/run", json=wire)
+    assert answer.status_code == 422
+    assert traffic.off_machine() == []
 
 
 @pytest.mark.parametrize("status", [200, 204])

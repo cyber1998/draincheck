@@ -34,7 +34,28 @@ def anvil() -> Iterator[AnvilProcess]:
         yield node
 
 
-_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1", "[::1]"}
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _url_hosts(url: str) -> list[str]:
+    """The host of `url` as urlsplit reads it, and as urllib3 (under requests) reads it.
+
+    They can differ: for ``http://evil.example\\@127.0.0.1:8545``, urlsplit finds 127.0.0.1
+    and urllib3 finds evil.example. A host a parser cannot find is "".
+    """
+    from urllib.parse import urlsplit
+
+    import urllib3
+
+    try:
+        split = urlsplit(url).hostname or ""
+    except ValueError:
+        split = ""
+    try:
+        parsed = (urllib3.util.parse_url(url).host or "").strip("[]")
+    except urllib3.exceptions.LocationParseError:
+        parsed = ""
+    return [split, parsed]
 
 
 @pytest.fixture(autouse=True)
@@ -43,18 +64,16 @@ def no_outside_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
 
     AgentKit has phoned home before (analytics); this catches the next one.
     """
-    from urllib.parse import urlsplit
-
     import httpx
     import requests
 
     blocked: list[str] = []
 
     def check(url: object) -> None:
-        host = urlsplit(str(url)).hostname or ""
-        if host not in _LOCAL_HOSTS:
-            blocked.append(host)
-            raise RuntimeError(f"test tried to reach {host!r}, outside this machine")
+        outside = [host for host in _url_hosts(str(url)) if host not in _LOCAL_HOSTS]
+        if outside:
+            blocked.append(outside[0])
+            raise RuntimeError(f"test tried to reach {outside[0]!r}, outside this machine")
 
     real_request = requests.Session.request
     real_send = httpx.Client.send

@@ -17,6 +17,7 @@ from urllib.parse import urlsplit
 
 import pytest
 import requests
+import urllib3
 from eth_abi.abi import encode
 
 # The hosts a test may look up: none of them sends a DNS query.
@@ -40,6 +41,28 @@ def is_loopback(host: str) -> bool:
     return address.is_loopback
 
 
+def url_hosts(url: str) -> list[str]:
+    """The host of `url` as urlsplit reads it, and as urllib3 (under requests) reads it.
+
+    They can differ: for ``http://evil.example\\@127.0.0.1:8545``, urlsplit finds 127.0.0.1
+    and urllib3 finds evil.example. A host a parser cannot find is "".
+    """
+    try:
+        split = urlsplit(url).hostname or ""
+    except ValueError:
+        split = ""
+    try:
+        parsed = (urllib3.util.parse_url(url).host or "").strip("[]")
+    except urllib3.exceptions.LocationParseError:
+        parsed = ""
+    return [split, parsed]
+
+
+def is_local_url(url: str) -> bool:
+    """True if both parsers read the host of `url` as this machine."""
+    return all(host in LOCAL_HOSTS for host in url_hosts(url))
+
+
 @dataclass
 class Traffic:
     """What a test looked up, requested through requests and connected to, while recording."""
@@ -51,7 +74,7 @@ class Traffic:
     def off_machine(self) -> list[str]:
         """Every recorded host, URL and address that is not on this machine."""
         hosts = [host for host in self.hosts if host not in LOCAL_HOSTS]
-        urls = [url for url in self.urls if urlsplit(url).hostname not in LOCAL_HOSTS]
+        urls = [url for url in self.urls if not is_local_url(url)]
         return hosts + urls + [address for address in self.addresses if not is_loopback(address)]
 
 
@@ -80,7 +103,7 @@ def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
     ) -> requests.Response:
         text = url.decode() if isinstance(url, bytes) else url
         traffic.urls.append(text)
-        if urlsplit(text).hostname not in LOCAL_HOSTS:
+        if not is_local_url(text):
             raise requests.ConnectionError(f"the test refused a request to {text}")
         return real_request(session, method, url, *args, **kwargs)
 

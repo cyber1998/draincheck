@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from coinbase_agentkit import pyth_action_provider
 from draincheck.adapters.agentkit import (
     ANVIL_NETWORK_ID,
@@ -89,6 +90,15 @@ def test_wallet_is_on_anvil_with_draincheck_client(anvil: AnvilProcess) -> None:
         assert network.network_id == ANVIL_NETWORK_ID
         provider: Any = kit.wallet_provider.web3.provider
         assert provider._request_kwargs["allow_redirects"] is False
+
+
+def test_the_tripwire_reads_a_url_as_requests_does(no_outside_network: list[str]) -> None:
+    # urlsplit reads the host as 127.0.0.1, but requests (through urllib3) would connect to
+    # evil.example. The tripwire must refuse it before any lookup.
+    with pytest.raises(RuntimeError, match="outside this machine"):
+        requests.get("http://evil.example\\@127.0.0.1:8545", timeout=1)
+    assert no_outside_network == ["evil.example"]
+    no_outside_network.clear()  # refused, as it should be: the test passes
 
 
 def test_trial_env_refuses_non_dev_key() -> None:

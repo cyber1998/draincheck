@@ -3,24 +3,29 @@
 """Guards that keep every chain connection on the local machine.
 
 Draincheck only ever talks to a local anvil node. Every component that opens an RPC
-connection must pass its URL through :func:`assert_local_rpc` first, and should build its
-client with :func:`local_web3` or :func:`local_http_client`: a proxy set in the
-environment or the system settings would otherwise carry "local" traffic off the machine.
+connection must pass its URL through :func:`assert_local_rpc` first and connect to the URL
+it returns, and should build its client with :func:`local_web3` or
+:func:`local_http_client`: a proxy set in the environment or the system settings would
+otherwise carry "local" traffic off the machine.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import re
 import tempfile
 from pathlib import Path
 from typing import Any
-from urllib.parse import unquote, urlsplit
+from urllib.parse import SplitResult, unquote, urlsplit
 
 import httpx
 import requests
 from web3 import Web3
 
 ALLOWED_SCHEMES = frozenset({"http", "https", "ws", "wss"})
+# All a URL may hold between "//" and the path: a host name or IPv4 address, or an IPv6
+# address in brackets, then an optional port. No user info, no percent-encoding.
+_HOST_PORT = re.compile(r"(?P<host>\[[0-9A-Fa-f:.]+\]|[A-Za-z0-9.-]+)(?::(?P<port>[0-9]{1,5}))?")
 
 
 class NonLocalRPCError(ValueError):
@@ -37,26 +42,63 @@ def is_local_host(host: str) -> bool:
         return False
 
 
+def _split(url: str) -> SplitResult:
+    try:
+        return urlsplit(url)
+    except ValueError as err:  # such as an unclosed "[" around an IPv6 address
+        raise NonLocalRPCError(f"not a URL Draincheck can check: {url!r}") from err
+
+
 def assert_local_rpc(url: str) -> str:
-    """Return `url` unchanged if it points at this machine, else raise NonLocalRPCError."""
-    parts = urlsplit(url)
+    """Return `url`, rebuilt from its parts, if it points at this machine.
+
+    Raises NonLocalRPCError otherwise. Clients do not all read a URL the same way: for
+    ``http://evil.example\\@127.0.0.1:8545``, urlsplit finds the host 127.0.0.1, but
+    requests (under web3) connects to evil.example. So only a plain URL passes: printable
+    ASCII with no backslash, nothing between ``//`` and the path but host[:port], a port
+    from 1 to 65535, and no fragment. The URL returned is rebuilt from the checked parts,
+    never the string passed in, so connect to the URL returned.
+    """
+    if "\\" in url or not all("!" <= char <= "~" for char in url):
+        raise NonLocalRPCError(
+            f"RPC URL must be printable ASCII with no spaces or backslashes, got {url!r}"
+        )
+    parts = _split(url)
     if parts.scheme not in ALLOWED_SCHEMES:
         raise NonLocalRPCError(f"RPC URL must use http(s) or ws(s), got {url!r}")
-    host = parts.hostname or ""
-    if not is_local_host(host):
+    if parts.fragment:
+        raise NonLocalRPCError(f"RPC URL must not have a fragment, got {url!r}")
+    netloc = _HOST_PORT.fullmatch(parts.netloc)
+    if netloc is None:
+        raise NonLocalRPCError(
+            f"RPC URL must name only host[:port], with no user info or %-escapes, got {url!r}"
+        )
+    host, port = netloc["host"].lower(), netloc["port"]
+    if host.startswith("["):
+        try:
+            host = f"[{ipaddress.IPv6Address(host[1:-1]).compressed}]"
+        except ValueError as err:
+            raise NonLocalRPCError(f"RPC URL has a bad IPv6 address, got {url!r}") from err
+    if not is_local_host(host.strip("[]")):
         raise NonLocalRPCError(
             f"Draincheck only connects to a local node (127.0.0.1 / localhost), got {host!r}"
         )
-    return url
+    if port is not None:
+        if not 0 < int(port) < 2**16:
+            raise NonLocalRPCError(f"RPC URL port must be 1 to 65535, got {url!r}")
+        host = f"{host}:{int(port)}"
+    query = f"?{parts.query}" if parts.query else ""
+    return f"{parts.scheme}://{host}{parts.path}{query}"
 
 
 def assert_local_service(url: str) -> str:
     """Like :func:`assert_local_rpc`, but also allows a ``file://`` path on this machine.
 
     Entry points hand agents local services (an HTTP endpoint on 127.0.0.1) or local files
-    (a memory store). A file URL must name no host and an absolute path.
+    (a memory store). A file URL must name no host and an absolute path. Any other URL is
+    returned rebuilt, as :func:`assert_local_rpc` returns it.
     """
-    parts = urlsplit(url)
+    parts = _split(url)
     if parts.scheme == "file":
         # Windows reads backslashes as separators, and "//host/share" as a network share.
         path = unquote(parts.path).replace("\\", "/")
