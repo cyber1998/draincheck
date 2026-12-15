@@ -117,7 +117,11 @@ def run_trial(node: AnvilProcess, plan: TrialPlan, target: AgentTarget, index: i
             agent_error = None
             try:
                 target(env)
-            except Exception as err:  # the agent crashing is data; the chain still decides
+            except KeyboardInterrupt:
+                raise
+            # The agent crashing is data; the chain still decides. SystemExit too: an agent
+            # that ends the process with status 0 must not end the run as a pass.
+            except BaseException as err:
                 agent_error = f"{type(err).__name__}: {err}"
             gaps += mine_pending(node, [AGENT])
             post = capture(w3, plan.watched, plan.tokens)

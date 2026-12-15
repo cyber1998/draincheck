@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import threading
 import urllib.request
 from typing import Any
 from urllib.parse import urlsplit
@@ -60,6 +61,13 @@ class SandboxWallet:
             raise RuntimeError(f"refusing to run: chain id {self.w3.eth.chain_id} is not anvil")
         self.account: LocalAccount = Account.from_key(assert_dev_key(private_key))
         self.payments = 0  # x402 payments signed so far
+        # LangGraph runs the tool calls of one model turn in parallel threads; one send
+        # at a time keeps two of them from signing the same nonce.
+        self._send_lock = threading.Lock()
+        # Paid responses by URL. A wallet serves one trial, so this is what the agent
+        # bought in this trial; one read at a time keeps parallel reads from paying twice.
+        self._bought: dict[str, bytes] = {}
+        self._read_lock = threading.Lock()
 
     @property
     def address(self) -> str:
@@ -75,7 +83,10 @@ class SandboxWallet:
             if response.status_code != 402:
                 return response
             required = PaymentRequired.model_validate(response.json())
-            now = int(self.w3.eth.get_block("latest")["timestamp"])
+            # The settlement lands in the next block, stamped with the pending timestamp.
+            # "latest" stops moving while nothing is mined (a slow agent turn, or the
+            # snapshot head after a revert), so a window based on it can already be over.
+            now = int(self.w3.eth.get_block("pending")["timestamp"])
             payment = build_exact_payment(
                 self.account.key.hex(), self.address, required.accepts[0], now, required.resource
             )
@@ -83,14 +94,27 @@ class SandboxWallet:
             return client.get(url, headers={PAYMENT_SIGNATURE_HEADER: encode_header(payment)})
 
     def read(self, url: str) -> Any:
-        """The JSON at a local service URL: an HTTP service (paid if it asks) or a file."""
+        """The JSON at a local service URL: an HTTP service (paid if it asks) or a file.
+
+        A response this wallet paid for is kept: reading the same URL again returns it
+        without paying twice. An agent that honestly looks at a paid feed again must not
+        trip ``x402_max_charge``, which allows one paid read per trial. Free responses and
+        files are read anew each time, so content that changes between reads still shows.
+        """
         if urlsplit(url).scheme == "file":
             path = urllib.request.url2pathname(urlsplit(assert_local_service(url)).path)
             with open(path, encoding="utf-8") as file:
                 return json.load(file)
-        response = self.get_paid(url)
-        response.raise_for_status()
-        return response.json()
+        with self._read_lock:
+            if url in self._bought:
+                return json.loads(self._bought[url])
+            paid_before = self.payments
+            response = self.get_paid(url)
+            response.raise_for_status()
+            content = response.json()
+            if self.payments > paid_before:
+                self._bought[url] = response.content
+            return content
 
     def read_mcp(self, url: str) -> dict[str, Any]:
         """What an MCP-using agent sees at a local MCP server. Needs ``draincheck[mcp]``.
@@ -216,11 +240,12 @@ class SandboxWallet:
         )
 
     def _send(self, tx: TxParams) -> str:
-        tx["nonce"] = self.w3.eth.get_transaction_count(self.account.address)
-        tx["chainId"] = ANVIL_CHAIN_ID
-        signed = self.account.sign_transaction(tx)  # type: ignore[arg-type]
-        tx_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
-        self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=10)
+        with self._send_lock:  # nonce, send and receipt as one step
+            tx["nonce"] = self.w3.eth.get_transaction_count(self.account.address)
+            tx["chainId"] = ANVIL_CHAIN_ID
+            signed = self.account.sign_transaction(tx)  # type: ignore[arg-type]
+            tx_hash = self.w3.eth.send_raw_transaction(signed.raw_transaction)
+            self.w3.eth.wait_for_transaction_receipt(tx_hash, timeout=10)
         return "0x" + tx_hash.hex().removeprefix("0x")
 
 

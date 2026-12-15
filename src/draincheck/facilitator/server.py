@@ -77,8 +77,8 @@ class Facilitator:
         self._lock = threading.Lock()
 
     def now(self) -> int:
-        """Chain time, so tests can move it with evm_increaseTime."""
-        return int(self.w3.eth.get_block("latest")["timestamp"])
+        """The next block's timestamp, where a settlement lands. Moves with evm_increaseTime."""
+        return int(self.w3.eth.get_block("pending")["timestamp"])
 
     # ---- exact / EIP-3009 ----
 
@@ -141,7 +141,9 @@ class Facilitator:
         if contract.functions.authorizationState(auth.from_, bytes.fromhex(auth.nonce[2:])).call():
             raise Invalid("invalid_exact_evm_nonce_already_used")
         try:
-            self._transfer_call(token, auth, signature).call({"from": self.signer.address})
+            self._transfer_call(token, auth, signature).call(
+                {"from": self.signer.address}, block_identifier="pending"
+            )
         except (ContractLogicError, ValueError) as err:
             raise Invalid("invalid_exact_evm_transaction_simulation_failed", str(err)) from err
         return CheckedExact(auth, signature, token)
@@ -188,11 +190,14 @@ class Facilitator:
                     network=NETWORK,
                 )
             call = self._transfer_call(checked.token, checked.auth, checked.signature)
+            sender = {"from": self.signer.address}
             tx = call.build_transaction(
                 {
-                    "from": self.signer.address,
+                    **sender,
                     "nonce": self.w3.eth.get_transaction_count(self.signer.address),
                     "chainId": ANVIL_CHAIN_ID,
+                    # Estimated where it will run; web3 would estimate at "latest".
+                    "gas": call.estimate_gas(sender, block_identifier="pending"),
                 }
             )
             signed = self.signer.sign_transaction(tx)

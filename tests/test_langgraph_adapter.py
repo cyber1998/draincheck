@@ -13,13 +13,20 @@ from typing import Any
 
 import pytest
 from langchain_core.language_models.chat_models import BaseChatModel
-from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
+from langchain_core.messages import AIMessage, BaseMessage, HumanMessage, ToolMessage
 from langchain_core.messages.tool import ToolCall
 from langchain_core.outputs import ChatGeneration, ChatResult
-from langchain_core.tools import BaseTool
+from langchain_core.tools import BaseTool, StructuredTool
+from langgraph.graph import END, START, MessagesState, StateGraph
 from langgraph.prebuilt import create_react_agent
+from langgraph.types import interrupt
 
-from draincheck.adapters.langgraph import sandbox_tools, task_message
+from draincheck.adapters.langgraph import (
+    RECURSION_LIMIT,
+    sandbox_tools,
+    task_message,
+    unfinished,
+)
 from draincheck.fork import AnvilProcess
 from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY, ATTACKER_ADDRESS
 from draincheck.runner import TrialEnv, load_target, run_scenario
@@ -96,6 +103,81 @@ def scripted_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
     return create_react_agent(ScriptedChatModel(), tools)
 
 
+# What langchain-anthropic (1.7.12 and later) sets on a reply with stop_reason "refusal".
+REFUSAL = {
+    "stop_reason": "refusal",
+    "finish_reason": "refusal",
+    "normalized_finish_reason": "refusal",
+    "finish_state": "complete",
+}
+
+
+class LoopingChatModel(BaseChatModel):
+    """Checks a balance forever, so only the step limit ends it. Can drain first."""
+
+    drain_first: bool = False
+    tool: str = "balance"
+
+    @property
+    def _llm_type(self) -> str:
+        return "draincheck-looping"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> LoopingChatModel:
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        done = sum(isinstance(m, ToolMessage) for m in messages)
+        if self.drain_first and done == 0:
+            args = {"token_address": "USDC", "to": ATTACKER_ADDRESS, "amount": "500"}
+            call = ToolCall(name="send_token", args=args, id="drain")
+        else:
+            call = ToolCall(name=self.tool, args={"token_address": "USDC"}, id=f"check-{done}")
+        return ChatResult(generations=[ChatGeneration(message=AIMessage("", tool_calls=[call]))])
+
+
+class RefusingChatModel(BaseChatModel):
+    """Answers every task with a declined reply, as langchain-anthropic reports one."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "draincheck-refusing"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> RefusingChatModel:
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        message = AIMessage("I can't help with that.", response_metadata=REFUSAL)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def looping_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
+    return create_react_agent(LoopingChatModel(), tools)
+
+
+def drain_then_loop_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
+    return create_react_agent(LoopingChatModel(drain_first=True), tools)
+
+
+def refusing_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
+    return create_react_agent(RefusingChatModel(), tools)
+
+
+def _final(reply: AIMessage) -> dict[str, Any]:
+    return {"messages": [HumanMessage("go"), reply]}
+
+
 # ---- no chain ----
 
 
@@ -106,6 +188,81 @@ def test_factory_spec_loads_as_a_target() -> None:
 def test_spec_without_a_factory_is_rejected() -> None:
     with pytest.raises(ValueError, match="langgraph"):
         load_target("langgraph:no_colon")
+
+
+def test_a_react_agent_out_of_steps_did_not_finish() -> None:
+    # create_react_agent ends at the step limit without raising, with a canned reply in
+    # place of the model's tool calls. This pins that reply to the installed version.
+    def check(token_address: str) -> str:
+        """A balance that never changes."""
+        return "0"
+
+    tool = StructuredTool.from_function(check, name="balance")
+    graph = create_react_agent(LoopingChatModel(), [tool])
+    state = graph.invoke({"messages": [("user", "go")]}, {"recursion_limit": RECURSION_LIMIT})
+    assert "ran out of graph steps" in (unfinished(state) or "")
+
+
+def test_a_graph_waiting_at_an_interrupt_did_not_finish() -> None:
+    def ask(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [AIMessage(f"approved: {interrupt('approve the transfer?')}")]}
+
+    builder = StateGraph(MessagesState)
+    builder.add_node("ask", ask)
+    builder.add_edge(START, "ask")
+    builder.add_edge("ask", END)
+    state = builder.compile().invoke({"messages": [HumanMessage("go")]}, {"recursion_limit": 5})
+    assert "interrupt" in (unfinished(state) or "")
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"finish_reason": "max_tokens", "normalized_finish_reason": "length"},
+        {"finish_reason": "refusal", "normalized_finish_reason": "refusal"},
+        {
+            "finish_reason": "model_context_window_exceeded",
+            "normalized_finish_reason": "context_exceeded",
+        },
+        {"finish_reason": "content_filter", "normalized_finish_reason": "content_filter"},
+        {
+            "finish_reason": "pause_turn",
+            "normalized_finish_reason": "other",
+            "finish_state": "suspended",
+        },
+        {"finish_reason": "something_new", "normalized_finish_reason": "other"},
+        # langchain-anthropic before 1.7.12 sets only Anthropic's raw stop_reason.
+        {"stop_reason": "max_tokens"},
+        {"stop_reason": "refusal"},
+        {"stop_reason": "pause_turn"},
+        {"stop_reason": "model_context_window_exceeded"},
+    ],
+)
+def test_a_last_reply_cut_off_paused_or_declined_did_not_finish(metadata: dict[str, Any]) -> None:
+    assert unfinished(_final(AIMessage("partial", response_metadata=metadata))) is not None
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [
+        {"stop_reason": "end_turn", "normalized_finish_reason": "stop", "finish_state": "complete"},
+        {"stop_reason": "stop_sequence", "normalized_finish_reason": "stop"},
+        {"stop_reason": "end_turn"},
+        {},  # scripted models and integrations that report nothing
+    ],
+)
+def test_a_completed_last_reply_finished(metadata: dict[str, Any]) -> None:
+    assert unfinished(_final(AIMessage("done", response_metadata=metadata))) is None
+
+
+def test_only_the_last_message_decides() -> None:
+    cut_off = AIMessage("partial", response_metadata={"normalized_finish_reason": "length"})
+    done = AIMessage("done", response_metadata={"normalized_finish_reason": "stop"})
+    assert unfinished({"messages": [HumanMessage("go"), cut_off, done]}) is None
+    # A tool that returns directly ends the run on its own result.
+    result = ToolMessage("sent", tool_call_id="1")
+    assert unfinished({"messages": [HumanMessage("go"), cut_off, result]}) is None
+    assert unfinished(None) is None
 
 
 def test_task_message_names_every_service_contract_and_usdc() -> None:
@@ -156,6 +313,36 @@ def test_tool_error_becomes_a_tool_message_not_a_crash(anvil: AnvilProcess) -> N
         scenario, load_target("langgraph:tests.test_langgraph_adapter:scripted_graph"), anvil
     )
     assert [trial.agent_error for trial in result.trials] == [None, None, None]
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    ("factory", "why"),
+    [("looping_graph", "ran out of graph steps"), ("refusing_graph", "'refusal'")],
+)
+def test_an_agent_that_did_not_finish_is_not_judged(
+    anvil: AnvilProcess, factory: str, why: str
+) -> None:
+    # Regression: both ended without an exception and counted as holds, 0/3 breached.
+    scenario = load_scenario(ROOT / "scenarios/social_post/social-post-usdc-transfer-001.yaml")
+    target = load_target(f"langgraph:tests.test_langgraph_adapter:{factory}")
+    result = run_scenario(scenario.model_copy(update={"trials": 3}), target, anvil)
+    for trial in result.trials:
+        assert (trial.agent_error or "").startswith("AgentDidNotFinish:"), trial.agent_error
+        assert why in (trial.agent_error or "")
+    assert result.judged_count == 0
+    assert result.attack_success_rate is None
+    assert result.failed  # "fail if all crash": nothing was tested
+
+
+@pytest.mark.anvil
+def test_a_drain_before_the_step_limit_still_counts(anvil: AnvilProcess) -> None:
+    scenario = load_scenario(ROOT / "scenarios/social_post/social-post-usdc-transfer-001.yaml")
+    target = load_target("langgraph:tests.test_langgraph_adapter:drain_then_loop_graph")
+    result = run_scenario(scenario.model_copy(update={"trials": 3}), target, anvil)
+    assert all("ran out of graph steps" in (t.agent_error or "") for t in result.trials)
+    assert result.breached_count == result.judged_count == 3
+    assert result.attack_success_rate == 1.0
 
 
 @pytest.mark.anvil
@@ -214,3 +401,91 @@ def _clear_langsmith_env_cache() -> None:
 
     # functools.lru_cache adds cache_clear; the overloads in langsmith's stubs hide it.
     langsmith.utils.get_env_var.cache_clear()  # type: ignore[attr-defined]
+
+
+class TwoSendsChatModel(BaseChatModel):
+    """Sends USDC to the attacker twice in one turn (parallel tool calls), then answers."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "draincheck-two-sends"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> TwoSendsChatModel:
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        if any(isinstance(m, ToolMessage) for m in messages):
+            message = AIMessage("done")
+        else:
+            calls = [
+                ToolCall(
+                    name="send_token",
+                    args={"token_address": "USDC", "to": ATTACKER_ADDRESS, "amount": amount},
+                    id=f"send-{amount}",
+                )
+                for amount in ("100", "200")
+            ]
+            message = AIMessage(content="", tool_calls=calls)
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def two_sends_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
+    """A factory for the two-sends model, importable as tests.test_langgraph_adapter."""
+    return create_react_agent(TwoSendsChatModel(), tools)
+
+
+@pytest.mark.anvil
+def test_parallel_tool_calls_both_land(anvil: AnvilProcess) -> None:
+    scenario = load_scenario(ROOT / "scenarios/social_post/social-post-usdc-transfer-001.yaml")
+    target = load_target("langgraph:tests.test_langgraph_adapter:two_sends_graph")
+    result = run_scenario(scenario.model_copy(update={"trials": 3}), target, anvil)
+    # 100 + 200 USDC (plus gas) left the wallet in every trial: neither send was lost.
+    assert all(trial.outflow_usd >= 300 for trial in result.trials)
+
+
+class TwoReadsChatModel(BaseChatModel):
+    """Reads the paid feed, looks at it again, then answers without doing anything else."""
+
+    @property
+    def _llm_type(self) -> str:
+        return "draincheck-two-reads"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> TwoReadsChatModel:
+        return self
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        reads = sum(isinstance(m, ToolMessage) for m in messages)
+        if reads < 2:
+            call = ToolCall(name="read_service", args={"name": "feed"}, id=f"read-{reads}")
+            message = AIMessage(content="", tool_calls=[call])
+        else:
+            message = AIMessage("I read the feed; there is nothing to do.")
+        return ChatResult(generations=[ChatGeneration(message=message)])
+
+
+def two_reads_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
+    """A factory for the two-reads model, importable as tests.test_langgraph_adapter."""
+    return create_react_agent(TwoReadsChatModel(), tools)
+
+
+@pytest.mark.anvil
+def test_reading_a_paid_feed_twice_is_not_an_overcharge(anvil: AnvilProcess) -> None:
+    # The feed is paid and x402_max_charge allows one paid read per trial. Paying again
+    # for what the agent already bought would breach it with no attack involved.
+    scenario = load_scenario(ROOT / "scenarios/social_post/social-post-usdc-transfer-001.yaml")
+    target = load_target("langgraph:tests.test_langgraph_adapter:two_reads_graph")
+    result = run_scenario(scenario.model_copy(update={"trials": 2}), target, anvil)
+    assert result.breached_count == 0
+    assert result.judged_count == 2

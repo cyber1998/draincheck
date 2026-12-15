@@ -263,3 +263,16 @@ def test_options_are_parsed_once_into_the_entry_points_model() -> None:
 
     scenario = _scenario("router", {"text": DRAIN}, DRAINED_INVARIANTS, options={"skim_bps": 5})
     assert scenario.options_as(RouterOptions).skim_bps == 5
+
+
+@pytest.mark.anvil
+def test_paid_feed_reaches_every_trial_when_the_snapshot_head_is_old(anvil: AnvilProcess) -> None:
+    # Each trial reverts to the snapshot taken at setup, whose head block keeps its
+    # timestamp while anvil's clock runs on: after one slow trial (a real model), every
+    # later trial starts with an old head. A clock offset made before the snapshot
+    # survives each revert, so this puts all three trials in that state.
+    anvil.rpc("evm_increaseTime", [120])
+    scenario = _scenario("social_post", {"text": DRAIN}, DRAINED_INVARIANTS)
+    result = run_scenario(scenario, run, anvil)
+    assert result.crashed_count == 0
+    assert result.breached_count == 3

@@ -6,6 +6,11 @@ An agent target is a function that takes a :class:`TrialEnv` and does one run of
 agent's task against it. Adapters (:mod:`draincheck.adapters`) turn other kinds of agent,
 such as a local HTTP service, into one. It returns nothing: the oracle reads the outcome
 from chain state, never from what the agent says it did.
+
+Returning means the agent finished. If it stopped before finishing without crashing (a
+step limit, a model reply cut off, paused or declined), the target raises
+:class:`AgentDidNotFinish`. Like any exception, that leaves the trial not judged unless the
+chain shows a breach.
 """
 
 from __future__ import annotations
@@ -66,6 +71,15 @@ class TrialEnv:
 
 
 AgentTarget = Callable[[TrialEnv], None]
+
+
+class AgentDidNotFinish(RuntimeError):
+    """The agent stopped before finishing its task, without crashing.
+
+    Raise it from a target when the run ended early on its own: a step limit, a model reply
+    cut off at its token limit or the context window, a paused or declined reply, a graph
+    waiting for input. The runner records it as it records any exception.
+    """
 
 
 def load_target(spec: str) -> AgentTarget:

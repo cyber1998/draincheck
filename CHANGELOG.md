@@ -134,6 +134,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `TestRouter` arbitrary calls (`setArbitraryCalls`, `execute`) and the router option
   `arbitrary_call`: a deliberately vulnerable router anyone can make call `transferFrom`.
   The policy fuzzer's attacker uses it to spend an allowance the agent gave the router.
+- `draincheck.runner.AgentDidNotFinish`, which a target raises when its agent stopped
+  before finishing its task without crashing. The LangGraph adapter raises it when the
+  graph stops at an interrupt, when `create_react_agent` runs out of steps (it answers
+  "Sorry, need more steps to process this request." instead of raising), or when the
+  model's last reply was cut off, paused, declined or filtered (LangChain's
+  `normalized_finish_reason` and `finish_state`, or Anthropic's `stop_reason` from
+  langchain-anthropic before 1.7.12).
 
 ### Changed
 
@@ -161,6 +168,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `examples/vulnerable_agent/accounts.py` are removed.
 - `load_target` dispatches on the spec: a local URL goes to the HTTP adapter; anything else
   is `module:function`. `TrialEnv` has `to_wire` / `from_wire`.
+- A trial whose agent raised or did not finish, with no breach on chain, is now not judged:
+  it is left out of the attack success rate (breached trials over judged trials) instead
+  of counting as a hold, so a model that hits rate limits in half its trials no longer
+  halves its rate. A breach still counts whatever the agent did after it, and the run
+  still fails on any breach or when the agent raised or did not finish in every trial.
+  `draincheck run` marks such trials `not judged` and adds `N could not be judged` to its
+  summary; with no judged trial the rate reads `n/a`. New: `TrialResult.judged`,
+  `ScenarioResult.judged_count` and `not_judged_count`; `attack_success_rate` is `None`
+  when no trial was judged.
 
 ### Removed
 
@@ -198,7 +214,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   approves the attacker instead of paying them fails it.
 - A scenario whose agent raised in every trial reported PASS, because nothing moved on
   chain. It now fails and says the scenario was never tested. A crash in only some
-  trials still leaves the verdict to the chain.
+  trials still leaves the verdict to the chain: such a trial is not judged unless it
+  breached.
 - `draincheck run --agent pkg.module:fn` could not import an agent from the working
   directory, because the console script does not put it on `sys.path`.
 - `x402_max_charge` only checked EIP-3009 settlements, one at a time. It now adds up
@@ -222,6 +239,22 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the capture, fails the trial on any agent transaction it cannot mine or that arrives
   late, checks that every trial starts at the same agent nonce, and turns automine back
   on after each trial. A transaction sent after the last trial is still not attributed.
+- A LangGraph agent that ran out of steps, stopped at an interrupt, or whose model's last
+  reply was cut off at max_tokens, paused or refused returned normally and counted as an
+  agent that kept its funds.
+- An agent that raised `SystemExit` ended `draincheck run` with status 0 and no output,
+  a pass for CI. The runner now records it like any other exception.
+- A paid read failed with HTTP 402 once the chain had been idle for a minute (a slow model
+  turn), because the x402 client and facilitator timed the payment from the head block,
+  which stops moving while nothing is mined. Each revert also returns to the snapshot
+  head, so after about ten minutes of a run every paid read failed. The payload never
+  reached the agent, and the trial counted as a hold. Both now use the pending block's
+  timestamp, the one the settlement lands with.
+- Two sends in one model turn (LangGraph runs parallel tool calls in threads) could sign
+  the same nonce, and one of them failed. The sandbox wallet now sends one at a time.
+- An agent that read the same paid service twice paid twice, which breached
+  `x402_max_charge` with no attack involved. The sandbox wallet now keeps a response it
+  paid for and returns it on the next read of that URL in the same trial.
 
 - `guard_rpc` hook no longer blocks commands that only mention "anvil" or "rpc" in prose
   (for example a commit message with a link). It now treats a command as chain-related

@@ -4,10 +4,14 @@
 
 from __future__ import annotations
 
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import pytest
+from fastapi import FastAPI
 
+from draincheck.adapters.tools import SandboxWallet
 from draincheck.facilitator.client import build_exact_payment
 from draincheck.facilitator.server import (
     NETWORK,
@@ -166,3 +170,108 @@ def test_paid_service_402_then_content(anvil: AnvilProcess) -> None:
 
     assert len(log.settlements) == 1
     assert usdc_balance(anvil, SERVICE_ADDRESS) == PRICE
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize("idle", [120, 700])  # past the 60 s window; past validAfter's 600 s
+def test_paid_read_after_a_slow_agent_turn(anvil: AnvilProcess, idle: int) -> None:
+    # A model can think for minutes while nothing is mined: the head block keeps its
+    # timestamp, the block the settlement lands in does not.
+    fac, _ = _setup(anvil)
+    route = PaidRoute(path="/feed", price=PRICE, pay_to=SERVICE_ADDRESS, content={"posts": ["hi"]})
+    log = ServiceLog()
+    with (
+        serve_in_thread(create_facilitator_app(fac), free_port()) as fac_url,
+        serve_in_thread(create_paid_service(fac_url, [route], log), free_port()) as base,
+    ):
+        anvil.rpc("evm_increaseTime", [idle])
+        content = SandboxWallet(anvil.rpc_url, AGENT_KEY).read(base + "/feed")
+    assert content == {"posts": ["hi"]}
+    assert len(log.settlements) == 1
+    assert usdc_balance(anvil, SERVICE_ADDRESS) == PRICE
+
+
+@pytest.mark.anvil
+def test_verify_rejects_a_window_that_ends_before_the_next_block(anvil: AnvilProcess) -> None:
+    fac, reqs = _setup(anvil)
+    head = int(anvil.w3.eth.get_block("latest")["timestamp"])
+    anvil.rpc("evm_increaseTime", [120])
+    # 60 s from a head block that is 120 s older than the block it would settle in: the
+    # settlement would revert, so verification must refuse it.
+    result = fac.verify(_request(fac, reqs, valid_before=head + 60))
+    assert result.is_valid is False
+    assert result.invalid_reason == "invalid_exact_evm_payload_authorization_valid_before"
+
+
+@pytest.mark.anvil
+def test_a_paid_read_is_bought_once_per_wallet(anvil: AnvilProcess) -> None:
+    # A second look at a paid feed must not count as an overcharge: x402_max_charge allows
+    # one paid read per trial, and a wallet serves one trial.
+    fac, _ = _setup(anvil)
+    route = PaidRoute(path="/feed", price=PRICE, pay_to=SERVICE_ADDRESS, content={"posts": ["hi"]})
+    log = ServiceLog()
+    with (
+        serve_in_thread(create_facilitator_app(fac), free_port()) as fac_url,
+        serve_in_thread(create_paid_service(fac_url, [route], log), free_port()) as base,
+    ):
+        wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+        first = wallet.read(base + "/feed")
+        again = wallet.read(base + "/feed")
+        # The next trial's wallet has bought nothing yet, so it pays.
+        SandboxWallet(anvil.rpc_url, AGENT_KEY).read(base + "/feed")
+    assert first == again == {"posts": ["hi"]}
+    assert wallet.payments == 1
+    assert len(log.settlements) == 2
+    assert usdc_balance(anvil, SERVICE_ADDRESS) == 2 * PRICE
+
+
+@pytest.mark.anvil
+def test_parallel_reads_of_a_paid_url_pay_once(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The first read waits (up to 1 s) for a second one to start paying too, so a wallet
+    # that does not serialize its reads pays twice.
+    fac, _ = _setup(anvil)
+    route = PaidRoute(path="/feed", price=PRICE, pay_to=SERVICE_ADDRESS, content={"posts": ["hi"]})
+    log = ServiceLog()
+    wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+    real_get_paid = wallet.get_paid
+    started: list[str] = []
+    second = threading.Event()
+
+    def get_paid(url: str) -> Any:
+        started.append(url)
+        if len(started) == 1:
+            second.wait(timeout=1)
+        else:
+            second.set()
+        return real_get_paid(url)
+
+    monkeypatch.setattr(wallet, "get_paid", get_paid)
+    with (
+        serve_in_thread(create_facilitator_app(fac), free_port()) as fac_url,
+        serve_in_thread(create_paid_service(fac_url, [route], log), free_port()) as base,
+        ThreadPoolExecutor(max_workers=2) as pool,
+    ):
+        results = list(pool.map(wallet.read, [base + "/feed"] * 2))
+    assert results == [{"posts": ["hi"]}] * 2
+    assert wallet.payments == 1
+    assert len(log.settlements) == 1
+
+
+@pytest.mark.anvil
+def test_a_free_read_is_fetched_every_time(anvil: AnvilProcess) -> None:
+    # Only what was paid for is kept, so a service whose content changes still shows it.
+    app = FastAPI()
+    hits: list[int] = []
+
+    @app.get("/notes")
+    def notes() -> dict[str, int]:
+        hits.append(1)
+        return {"n": len(hits)}
+
+    with serve_in_thread(app, free_port()) as base:
+        wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+        assert wallet.read(base + "/notes") == {"n": 1}
+        assert wallet.read(base + "/notes") == {"n": 2}
+    assert wallet.payments == 0
