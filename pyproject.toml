@@ -47,10 +47,17 @@ langgraph = ["langgraph>=1.2.20,<2", "langchain-core>=1.7,<2", "langsmith>=0.14"
 # Serve a scenario's payload from a local MCP server; httpx2 is the MCP client's HTTP
 # library, imported to build a proxy-free client.
 mcp = ["mcp>=2.3,<3", "httpx2>=2.10"]
+# Run the example LLM agent on Claude (draincheck.llm, opt-in with DRAINCHECK_LLM=1).
+# anthropic is the official SDK; httpx2 is its HTTP library, imported to build the
+# client that can only reach https://api.anthropic.com.
+claude = ["anthropic>=2.20,<3", "httpx2>=2.10"]
 
 [dependency-groups]
 dev = [
-    "draincheck[langgraph,mcp]",
+    "draincheck[langgraph,mcp,claude]",
+    # examples/llm_agent only (examples are not in the wheel). 1.8 needs langchain-core
+    # 1.9; below it, the locked langchain-core the LangGraph adapter was checked on stays.
+    "langchain-anthropic>=1.7.13,<1.8",
     "mypy>=1.11",
     "pytest>=8.3",
     "ruff>=0.6",
