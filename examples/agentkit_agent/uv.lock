@@ -972,7 +972,7 @@ requires-dist = [
     { name = "requests", specifier = ">=2.31" },
     { name = "typer", specifier = ">=0.12" },
     { name = "uvicorn", specifier = ">=0.30" },
-    { name = "web3", specifier = ">=7.0" },
+    { name = "web3", specifier = ">=7.15" },
 ]
 provides-extras = ["langgraph", "mcp"]
 

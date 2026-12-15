@@ -27,7 +27,7 @@ dependencies = [
     "requests>=2.31",   # used by web3; Draincheck builds its proxy-free RPC session
     "typer>=0.12",      # CLI
     "uvicorn>=0.30",    # serves the local mock services
-    "web3>=7.0",        # talks to the local anvil chain
+    "web3>=7.15",       # first release that uses the given proxy-free session on every thread
 ]
 
 [project.urls]
