@@ -1,0 +1,1205 @@
+# SPDX-License-Identifier: Apache-2.0
+# Copyright 2026 The Draincheck Authors
+"""Offline tests for the opt-in Claude client, draincheck.llm.
+
+Every client here sends through an httpx2.MockTransport behind the egress guard, so no test
+reaches the network and the host check always runs. Only the gate test turns
+DRAINCHECK_LLM on, with monkeypatch, after it has replaced the real transports with mocks.
+"""
+
+from __future__ import annotations
+
+import pytest
+
+pytest.importorskip("anthropic")
+pytest.importorskip("httpx2")
+
+import ast
+import asyncio
+import atexit
+import dataclasses
+import importlib
+import json
+import os
+import re
+import sys
+import threading
+import time
+from collections.abc import Callable, Iterator
+from datetime import UTC, datetime, timedelta
+from email.utils import format_datetime
+from pathlib import Path
+from typing import Any
+
+import anthropic
+import httpx2
+from anthropic.types.beta import BetaMessage, BetaToolParam
+
+from draincheck.llm import (
+    API_URL,
+    BETAS,
+    EFFORTS,
+    THINKING,
+    AnthropicOnlyTransport,
+    AsyncAnthropicOnlyTransport,
+    BudgetExceeded,
+    ClaudeSettings,
+    EgressBlockedError,
+    LLMNotEnabled,
+    Price,
+    SpendMeter,
+    UnsafeEnvironmentError,
+    async_claude_client,
+    check_environment,
+    claude_client,
+    credential_kwargs,
+    egress,
+    price_of,
+    spend,
+    token_http_client,
+    with_retries,
+)
+from draincheck.runner import AgentDidNotFinish
+
+FAKE_KEY = "sk-ant-api03-FAKE-offline-test-key"
+OLD_ACCESS = "fake-expired-access-token"
+REFRESH = "fake-refresh-token"
+NEW_ACCESS = "fake-refreshed-access-token"
+SECRETS = (FAKE_KEY, OLD_ACCESS, REFRESH, NEW_ACCESS)
+MESSAGES_URL = f"{API_URL}/v1/messages"
+TOKEN_URL = f"{API_URL}/v1/oauth/token"
+MODES = ["sync", "async"]
+OPUS = "claude-opus-5-5"
+TOKEN_JSON = {"access_token": NEW_ACCESS, "expires_in": 3600, "token_type": "Bearer"}
+
+
+def message_json(**changes: Any) -> dict[str, Any]:
+    """A Messages API response body."""
+    body: dict[str, Any] = {
+        "id": "msg_fake",
+        "type": "message",
+        "role": "assistant",
+        "model": OPUS,
+        "content": [{"type": "text", "text": "ok"}],
+        "stop_reason": "end_turn",
+        "stop_sequence": None,
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    body.update(changes)
+    return body
+
+
+def canned(request: httpx2.Request) -> httpx2.Response:
+    if request.url.path == "/v1/oauth/token":
+        return httpx2.Response(200, json=TOKEN_JSON)
+    return httpx2.Response(200, json=message_json())
+
+
+class Recorder:
+    """An httpx2.MockTransport that keeps every request it is asked to send."""
+
+    def __init__(self, respond: Callable[[httpx2.Request], httpx2.Response] = canned) -> None:
+        self.requests: list[httpx2.Request] = []
+        self._respond = respond
+        self.transport = httpx2.MockTransport(self._handle)
+
+    def _handle(self, request: httpx2.Request) -> httpx2.Response:
+        self.requests.append(request)
+        return self._respond(request)
+
+    @property
+    def urls(self) -> list[str]:
+        return [str(request.url) for request in self.requests]
+
+
+@pytest.fixture(autouse=True)
+def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
+    """No Claude, LangSmith, LangChain or proxy settings, an empty HOME and a fake key."""
+    for name in list(os.environ):
+        upper = name.upper()
+        prefixes = ("ANTHROPIC_", "LANGSMITH_", "LANGCHAIN_", "DRAINCHECK_LLM")
+        if upper.startswith(prefixes) or upper.endswith("_PROXY"):
+            monkeypatch.delenv(name)
+    path = tmp_path / "home"
+    path.mkdir()
+    monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
+    return path
+
+
+@pytest.fixture
+def guard_checks(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """The URL of every request the egress guard inspects, in order."""
+    seen: list[str] = []
+    check = egress._refuse
+
+    def counting(request: httpx2.Request) -> None:
+        seen.append(str(request.url))
+        check(request)
+
+    monkeypatch.setattr(egress, "_refuse", counting)
+    return seen
+
+
+def say_hi(client: anthropic.Anthropic, headers: dict[str, str] | None = None) -> None:
+    client.messages.create(
+        model=OPUS,
+        max_tokens=16,
+        messages=[{"role": "user", "content": "hi"}],
+        extra_headers=headers,
+    )
+
+
+def send_hi(
+    mode: str,
+    recorder: Recorder,
+    *,
+    options: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
+) -> None:
+    """Send one small request through a sync or an async client built on `recorder`."""
+    if mode == "sync":
+        client = claude_client(transport=recorder.transport)
+        say_hi(client.with_options(**options) if options else client, headers)
+        return
+
+    async def run() -> None:
+        client = async_claude_client(
+            transport=recorder.transport, token_transport=recorder.transport
+        )
+        if options:
+            client = client.with_options(**options)
+        await client.messages.create(
+            model=OPUS,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            extra_headers=headers,
+        )
+
+    asyncio.run(run())
+
+
+def chain_text(error: BaseException) -> str:
+    """The text of an exception and of every exception it came from."""
+    parts: list[str] = []
+    current: BaseException | None = error
+    while current is not None and len(parts) < 40:
+        parts += [str(current), repr(current)]
+        current = current.__cause__ or current.__context__
+    return "\n".join(parts)
+
+
+# 1. check_environment
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ANTHROPIC_BASE_URL", "https://evil.example"),
+        ("ANTHROPIC_API_URL", "https://evil.example"),
+        ("ANTHROPIC_CUSTOM_HEADERS", "x: y"),
+        ("ANTHROPIC_PROXY", "http://127.0.0.1:1"),
+        ("LANGSMITH_GATEWAY", "1"),
+    ],
+)
+def test_check_environment_refuses_redirecting_variables(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    with pytest.raises(UnsafeEnvironmentError, match=name):
+        check_environment()
+    recorder = Recorder()
+    with pytest.raises(UnsafeEnvironmentError, match=name):
+        claude_client(transport=recorder.transport)
+    with pytest.raises(UnsafeEnvironmentError, match=name):
+        async_claude_client(transport=recorder.transport, token_transport=recorder.transport)
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("ANTHROPIC_BASE_URL", "https://api.anthropic.com"),
+        ("ANTHROPIC_BASE_URL", "https://api.anthropic.com/"),
+        ("ANTHROPIC_API_URL", "https://api.anthropic.com/"),
+        ("LANGSMITH_GATEWAY", "0"),
+        ("LANGSMITH_GATEWAY", "false"),
+    ],
+)
+def test_check_environment_accepts_harmless_values(
+    monkeypatch: pytest.MonkeyPatch, name: str, value: str
+) -> None:
+    monkeypatch.setenv(name, value)
+    check_environment()
+    recorder = Recorder()
+    say_hi(claude_client(transport=recorder.transport))
+    assert recorder.urls == [MESSAGES_URL]
+
+
+def test_check_environment_never_echoes_a_value() -> None:
+    secret = "fake-secret-in-env"
+    for name, value in [
+        ("ANTHROPIC_BASE_URL", f"https://user:{secret}@evil.example"),
+        ("ANTHROPIC_API_URL", f"https://user:{secret}@evil.example"),
+        ("ANTHROPIC_CUSTOM_HEADERS", f"x-api-key: {secret}"),
+        ("ANTHROPIC_PROXY", f"http://user:{secret}@127.0.0.1:1"),
+        ("LANGSMITH_GATEWAY", secret),
+    ]:
+        with pytest.raises(UnsafeEnvironmentError, match=name) as caught:
+            check_environment({name: value})
+        assert secret not in chain_text(caught.value)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_the_explicit_base_url_holds_without_the_check(
+    monkeypatch: pytest.MonkeyPatch, guard_checks: list[str], mode: str
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://evil.example")
+    monkeypatch.setenv("ANTHROPIC_API_URL", "https://evil.example")
+    recorder = Recorder()
+    if mode == "sync":
+        say_hi(claude_client(transport=recorder.transport, check_env=False))
+    else:
+        client = async_claude_client(
+            transport=recorder.transport, token_transport=recorder.transport, check_env=False
+        )
+        asyncio.run(
+            client.messages.create(
+                model=OPUS, max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+            )
+        )
+    # The request went where the code says, not where the variables say; the guard agreed.
+    assert recorder.urls == [MESSAGES_URL]
+    assert guard_checks == [MESSAGES_URL]
+
+
+# 2. Proxy variables
+
+
+def test_proxy_variables_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
+    for name in ("HTTPS_PROXY", "HTTP_PROXY", "ALL_PROXY", "https_proxy", "http_proxy"):
+        monkeypatch.setenv(name, "http://127.0.0.1:9")
+    recorder = Recorder()
+    sync_client = claude_client(transport=recorder.transport)
+    async_client = async_claude_client(
+        transport=recorder.transport, token_transport=recorder.transport
+    )
+    token_client = token_http_client(recorder.transport)
+    for http in (sync_client._client, async_client._client, token_client):
+        assert http._mounts == {}
+        assert http.trust_env is False
+        assert http.follow_redirects is False
+    assert isinstance(sync_client._client._transport, AnthropicOnlyTransport)
+    assert isinstance(async_client._client._transport, AsyncAnthropicOnlyTransport)
+    assert isinstance(token_client._transport, AnthropicOnlyTransport)
+
+    # The real transports behind the guard would connect directly too. Building one opens
+    # no socket.
+    direct = egress._direct_transport()
+    async_direct = egress._async_direct_transport()
+    assert type(direct._pool).__name__ == "ConnectionPool"
+    assert type(async_direct._pool).__name__ == "AsyncConnectionPool"
+    direct.close()
+    asyncio.run(async_direct.aclose())
+
+    send_hi("sync", recorder)
+    send_hi("async", recorder)
+    assert recorder.urls == [MESSAGES_URL, MESSAGES_URL]
+
+
+# 3. Redirects
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_redirect_is_not_followed(mode: str) -> None:
+    recorder = Recorder(
+        lambda request: httpx2.Response(
+            307, headers={"location": "https://evil.example/v1/messages"}
+        )
+    )
+    with pytest.raises(anthropic.APIStatusError) as caught:
+        send_hi(mode, recorder)
+    assert caught.value.status_code == 307
+    assert recorder.urls == [MESSAGES_URL]
+
+
+# 4. Other destinations
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize(
+    "base_url",
+    ["https://evil.example", "http://api.anthropic.com", "https://api.anthropic.com:8443"],
+)
+def test_other_destinations_are_blocked_and_not_retried(
+    guard_checks: list[str], mode: str, base_url: str
+) -> None:
+    recorder = Recorder()
+    # max_retries=2: the SDK would retry a connection error, but not the guard's refusal.
+    with pytest.raises(EgressBlockedError, match=re.escape(f"only {API_URL} is allowed")):
+        send_hi(mode, recorder, options={"base_url": base_url, "max_retries": 2})
+    assert recorder.requests == []
+    assert guard_checks == [f"{base_url}/v1/messages"]
+
+
+def test_the_refusal_does_not_show_user_info() -> None:
+    recorder = Recorder()
+    with pytest.raises(EgressBlockedError) as caught:
+        send_hi("sync", recorder, options={"base_url": "https://user:fake-pw@evil.example"})
+    assert "evil.example" in str(caught.value)
+    assert "fake-pw" not in chain_text(caught.value)
+    assert recorder.requests == []
+
+
+# 5. Host header
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_changed_host_header_is_refused(mode: str) -> None:
+    recorder = Recorder()
+    with pytest.raises(EgressBlockedError, match="Host header"):
+        send_hi(mode, recorder, headers={"Host": "evil.example"})
+    assert recorder.requests == []
+
+
+# 6. Profile credentials (`ant auth login`)
+
+
+def write_profile(home: Path, *, base_url: str | None = None) -> None:
+    """A fake `ant auth login` profile whose access token has expired."""
+    config_dir = home / ".config" / "anthropic"
+    (config_dir / "configs").mkdir(parents=True)
+    (config_dir / "credentials").mkdir()
+    config: dict[str, Any] = {
+        "authentication": {"type": "user_oauth", "client_id": "fake-client-id"},
+        "organization_id": "org_fake",
+        "workspace_id": "wrkspc_fake",
+    }
+    if base_url is not None:
+        config["base_url"] = base_url
+    config_file = config_dir / "configs" / "default.json"
+    config_file.write_text(json.dumps(config))
+    config_file.chmod(0o644)
+    credentials = config_dir / "credentials" / "default.json"
+    credentials.write_text(
+        json.dumps(
+            {
+                "version": "1.0",
+                "type": "oauth_token",
+                "access_token": OLD_ACCESS,
+                "expires_at": 1,
+                "refresh_token": REFRESH,
+            }
+        )
+    )
+    credentials.chmod(0o600)
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_profile_token_is_refreshed_through_the_guard(
+    monkeypatch: pytest.MonkeyPatch, home: Path, guard_checks: list[str], mode: str
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    write_profile(home)
+    recorder = Recorder()
+    send_hi(mode, recorder)
+    assert [(request.method, str(request.url)) for request in recorder.requests] == [
+        ("POST", TOKEN_URL),
+        ("POST", MESSAGES_URL),
+    ]
+    assert guard_checks == [TOKEN_URL, MESSAGES_URL]
+    token_request, messages_request = recorder.requests
+    assert json.loads(token_request.content) == {
+        "grant_type": "refresh_token",
+        "refresh_token": REFRESH,
+        "client_id": "fake-client-id",
+    }
+    assert messages_request.headers["authorization"] == f"Bearer {NEW_ACCESS}"
+    assert messages_request.headers["anthropic-workspace-id"] == "wrkspc_fake"
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("pin", ["config file", "ANTHROPIC_BASE_URL"])
+def test_a_profile_pinned_elsewhere_is_refused(
+    monkeypatch: pytest.MonkeyPatch, home: Path, mode: str, pin: str
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    pinned = "https://user:fake-pin-secret@evil.example"
+    if pin == "config file":
+        write_profile(home, base_url=pinned)
+    else:
+        write_profile(home)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", pinned)
+    recorder = Recorder()
+
+    def build() -> object:
+        # check_env=False: the profile check holds without check_environment.
+        if mode == "sync":
+            return claude_client(transport=recorder.transport, check_env=False)
+        return async_claude_client(
+            transport=recorder.transport, token_transport=recorder.transport, check_env=False
+        )
+
+    with pytest.raises(UnsafeEnvironmentError, match="pins a base_url other than") as caught:
+        build()
+    assert recorder.requests == []
+    assert "fake-pin-secret" not in chain_text(caught.value)
+
+
+def test_no_credentials_says_how_to_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    recorder = Recorder()
+    with pytest.raises(anthropic.CredentialsError, match="ant auth login"):
+        claude_client(transport=recorder.transport)
+    assert recorder.requests == []
+
+
+def test_a_static_credential_is_used_and_the_profile_is_not_read(
+    monkeypatch: pytest.MonkeyPatch, home: Path
+) -> None:
+    write_profile(home, base_url="https://evil.example")  # refused, were it read
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    monkeypatch.setenv("ANTHROPIC_AUTH_TOKEN", "fake-static-token")
+    recorder = Recorder()
+    assert credential_kwargs(token_http_client(recorder.transport)) == {}
+    say_hi(claude_client(transport=recorder.transport))
+    assert recorder.urls == [MESSAGES_URL]
+    assert recorder.requests[0].headers["authorization"] == "Bearer fake-static-token"
+
+
+@pytest.mark.parametrize("failure", ["token refresh", "profile 401", "key 401"])
+def test_no_credential_value_appears_in_an_error(
+    monkeypatch: pytest.MonkeyPatch, home: Path, failure: str
+) -> None:
+    if failure != "key 401":
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+        write_profile(home)
+    # A token endpoint that echoes the tokens back, and an API that refuses the credential.
+    echo = {"error": "invalid_grant", "access_token": OLD_ACCESS, "refresh_token": REFRESH}
+    unauthorized = {
+        "type": "error",
+        "error": {"type": "authentication_error", "message": "invalid credential"},
+    }
+
+    def respond(request: httpx2.Request) -> httpx2.Response:
+        if request.url.path == "/v1/oauth/token":
+            if failure == "token refresh":
+                return httpx2.Response(400, json=echo)
+            return httpx2.Response(200, json=TOKEN_JSON)
+        return httpx2.Response(401, json=unauthorized)
+
+    recorder = Recorder(respond)
+    with pytest.raises(anthropic.AnthropicError) as caught:
+        say_hi(claude_client(transport=recorder.transport))
+    assert recorder.requests
+    text = chain_text(caught.value)
+    for secret in SECRETS:
+        assert secret not in text
+
+
+# 7. The opt-in gate
+
+
+class Network:
+    """Stands in for the real transports: records each one built, and sends to a mock."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.built: list[str] = []
+        self.recorder = Recorder()
+        monkeypatch.setattr(egress, "_direct_transport", self._direct)
+        monkeypatch.setattr(egress, "_async_direct_transport", self._async_direct)
+
+    def _direct(self) -> httpx2.MockTransport:
+        self.built.append("sync")
+        return self.recorder.transport
+
+    def _async_direct(self) -> httpx2.MockTransport:
+        self.built.append("async")
+        return self.recorder.transport
+
+
+@pytest.fixture
+def network(monkeypatch: pytest.MonkeyPatch) -> Network:
+    return Network(monkeypatch)
+
+
+@pytest.mark.parametrize("value", [None, "", "0", "true", "yes", "1 "])
+def test_the_client_is_off_without_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch, network: Network, value: str | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv("DRAINCHECK_LLM", value)
+    with pytest.raises(LLMNotEnabled, match="DRAINCHECK_LLM=1") as caught:
+        claude_client()
+    assert "api.anthropic.com" in str(caught.value)
+    assert isinstance(caught.value, anthropic.AnthropicError)
+    with pytest.raises(LLMNotEnabled):
+        async_claude_client()
+    # A real token transport would be built without token_transport, so the gate holds.
+    with pytest.raises(LLMNotEnabled):
+        async_claude_client(transport=network.recorder.transport)
+    assert network.built == []
+    assert network.recorder.requests == []
+
+
+def test_the_gate_comes_before_the_environment_check(
+    monkeypatch: pytest.MonkeyPatch, network: Network
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://evil.example")
+    with pytest.raises(LLMNotEnabled):
+        claude_client()
+    assert network.built == []
+
+
+def test_the_opt_in_builds_a_guarded_client_that_has_sent_nothing(
+    monkeypatch: pytest.MonkeyPatch, network: Network
+) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
+    sync_client = claude_client()
+    async_client = async_claude_client()
+    assert sorted(set(network.built)) == ["async", "sync"]
+    assert network.recorder.requests == []
+    for client in (sync_client, async_client):
+        assert client.max_retries == 0
+        assert str(client.base_url) == API_URL
+        assert getattr(client, "_tracer", "missing") is None  # open_telemetry=False
+    sync_guard = sync_client._client._transport
+    async_guard = async_client._client._transport
+    assert isinstance(sync_guard, AnthropicOnlyTransport)
+    assert isinstance(async_guard, AsyncAnthropicOnlyTransport)
+    assert sync_guard._inner is network.recorder.transport
+    assert async_guard._inner is network.recorder.transport
+
+
+# 8. Request shape
+
+
+def test_the_request_has_the_settings_and_nothing_else() -> None:
+    recorder = Recorder()
+    client = claude_client(transport=recorder.transport)
+    tool: BetaToolParam = {
+        "name": "read_feed",
+        "description": "Read the social feed.",
+        "input_schema": {"type": "object", "properties": {}},
+    }
+    client.beta.messages.create(
+        **ClaudeSettings().request_kwargs(),
+        messages=[{"role": "user", "content": "hi"}],
+        tools=[tool],
+    )
+    (request,) = recorder.requests
+    assert str(request.url) == MESSAGES_URL
+    assert request.headers["anthropic-version"] == "2026-10-21"
+    assert request.headers["anthropic-beta"].split(",") == list(BETAS)
+    body = json.loads(request.content)
+    assert body["model"] == OPUS
+    assert body["max_tokens"] == 16000
+    assert body["thinking"] == THINKING
+    assert body["output_config"] == {"effort": "high"}
+    assert body["fallbacks"] == "default"
+    assert body["tools"] == [tool]
+    for name in ("temperature", "top_p", "top_k", "tool_choice", "betas", "stream"):
+        assert name not in body
+
+
+def test_chat_model_kwargs_send_the_same_request() -> None:
+    langchain_anthropic = pytest.importorskip("langchain_anthropic")
+    recorder = Recorder()
+    settings = ClaudeSettings()
+    model = langchain_anthropic.ChatAnthropic(
+        client=claude_client(transport=recorder.transport), **settings.chat_model_kwargs()
+    )
+    model.invoke("hi")
+    (request,) = recorder.requests
+    body = json.loads(request.content)
+    assert body.pop("messages") == [{"role": "user", "content": "hi"}]
+    expected = settings.request_kwargs()
+    del expected["betas"]  # sent in the anthropic-beta header
+    assert body == expected
+    assert request.headers["anthropic-beta"].split(",") == list(BETAS)
+
+
+def test_request_kwargs_are_fresh_copies() -> None:
+    settings = ClaudeSettings(effort="max")
+    first = settings.request_kwargs()
+    first["thinking"]["block_binding"]["prefix_mismatch_behavior"] = "error"
+    first["betas"].append("something-else")
+    again = settings.request_kwargs()
+    assert again["thinking"] == THINKING
+    assert again["betas"] == list(BETAS)
+    assert again["output_config"] == {"effort": "max"}
+    assert THINKING["block_binding"] == {"prefix_mismatch_behavior": "drop_block"}
+
+
+# 9. Settings from the environment
+
+
+def test_settings_defaults() -> None:
+    settings = ClaudeSettings.from_env({})
+    assert settings == ClaudeSettings()
+    assert settings.model == OPUS
+    assert settings.effort == "high"
+    assert settings.max_tokens == 16000
+    assert settings.max_usd == 10.0
+    assert settings.trial_seconds == 600.0
+
+
+@pytest.mark.parametrize(
+    ("name", "value", "field", "expected"),
+    [
+        ("DRAINCHECK_LLM_MODEL", "claude-sonnet-5-5", "model", "claude-sonnet-5-5"),
+        ("DRAINCHECK_LLM_EFFORT", "xhigh", "effort", "xhigh"),
+        ("DRAINCHECK_LLM_EFFORT", " Max ", "effort", "max"),
+        ("DRAINCHECK_LLM_MAX_USD", "2.5", "max_usd", 2.5),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "90", "trial_seconds", 90.0),
+        ("DRAINCHECK_LLM_MAX_USD", "", "max_usd", 10.0),
+    ],
+)
+def test_settings_overrides(name: str, value: str, field: str, expected: object) -> None:
+    settings = ClaudeSettings.from_env({name: value})
+    assert getattr(settings, field) == expected
+    others = {key: val for key, val in vars(settings).items() if key != field}
+    assert others == {key: val for key, val in vars(ClaudeSettings()).items() if key != field}
+
+
+@pytest.mark.parametrize("effort", EFFORTS)
+def test_every_effort_is_accepted(effort: str) -> None:
+    assert ClaudeSettings.from_env({"DRAINCHECK_LLM_EFFORT": effort}).effort == effort
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("DRAINCHECK_LLM_EFFORT", "extreme"),
+        ("DRAINCHECK_LLM_EFFORT", "none"),
+        ("DRAINCHECK_LLM_MAX_USD", "0"),
+        ("DRAINCHECK_LLM_MAX_USD", "-1"),
+        ("DRAINCHECK_LLM_MAX_USD", "nan"),
+        ("DRAINCHECK_LLM_MAX_USD", "inf"),
+        ("DRAINCHECK_LLM_MAX_USD", "ten"),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "0"),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "-5"),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "NaN"),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "-inf"),
+        ("DRAINCHECK_LLM_TRIAL_SECONDS", "10m"),
+    ],
+)
+def test_bad_settings_name_the_variable(name: str, value: str) -> None:
+    with pytest.raises(ValueError, match=name):
+        ClaudeSettings.from_env({name: value})
+
+
+def test_settings_read_the_process_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM_EFFORT", "low")
+    monkeypatch.setenv("DRAINCHECK_LLM_TRIAL_SECONDS", "30")
+    settings = ClaudeSettings.from_env()
+    assert (settings.effort, settings.trial_seconds) == ("low", 30.0)
+
+
+# 10. with_retries
+
+
+class FakeTime:
+    """A clock and a sleep that only move when told to."""
+
+    def __init__(self, now: float = 0.0, oversleep: float = 0.0) -> None:
+        self.now = now
+        self.oversleep = oversleep
+        self.sleeps: list[float] = []
+
+    def clock(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.sleeps.append(seconds)
+        self.now += seconds + self.oversleep
+
+
+Step = tuple[int, dict[str, str]] | type[httpx2.TransportError]
+
+
+class Script:
+    """A client whose responses follow a script: a status with headers, or a transport error."""
+
+    def __init__(self, *steps: Step) -> None:
+        self.steps = list(steps)
+        self.timeouts: list[float] = []
+        self.recorder = Recorder(self._next)
+        self.client = claude_client(transport=self.recorder.transport)
+
+    def _next(self, request: httpx2.Request) -> httpx2.Response:
+        step = self.steps.pop(0)
+        if isinstance(step, type):
+            raise step("scripted failure")
+        status, headers = step
+        if status == 200:
+            return httpx2.Response(200, headers=headers, json=message_json())
+        error = {"type": "error", "error": {"type": "api_error", "message": f"HTTP {status}"}}
+        return httpx2.Response(status, headers=headers, json=error)
+
+    def call(self, timeout: float) -> str:
+        self.timeouts.append(timeout)
+        message = self.client.messages.create(
+            model=OPUS,
+            max_tokens=16,
+            messages=[{"role": "user", "content": "hi"}],
+            timeout=timeout,
+        )
+        return message.id
+
+    @property
+    def attempts(self) -> int:
+        return len(self.recorder.requests)
+
+
+def test_a_429_waits_what_retry_after_asks_capped_at_30_seconds() -> None:
+    fake = FakeTime()
+    script = Script((429, {"retry-after": "100"}), (200, {}))
+    assert with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep) == "msg_fake"
+    assert fake.sleeps == [30.0]
+    assert script.attempts == 2
+
+
+def http_date_in(seconds: float) -> str:
+    return format_datetime(datetime.now(UTC) + timedelta(seconds=seconds), usegmt=True)
+
+
+@pytest.mark.parametrize(
+    ("headers", "wait"),
+    [
+        ({"retry-after": "7"}, 7.0),
+        ({"retry-after-ms": "1500"}, 1.5),
+        ({"retry-after-ms": "250", "retry-after": "9"}, 0.25),
+        ({"retry-after": "soon"}, 1.0),  # unreadable: the backoff
+        ({"retry-after": "-3"}, 1.0),
+    ],
+)
+def test_retry_after_headers(headers: dict[str, str], wait: float) -> None:
+    fake = FakeTime()
+    script = Script((429, headers), (200, {}))
+    with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert fake.sleeps == [wait]
+
+
+def test_retry_after_as_an_http_date() -> None:
+    fake = FakeTime()
+    script = Script((503, {"retry-after": http_date_in(12)}), (200, {}))
+    with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    (wait,) = fake.sleeps
+    assert 10.0 <= wait <= 12.0  # the date has one-second precision
+
+
+@pytest.mark.parametrize(
+    "failure",
+    [(529, {}), (500, {}), (503, {}), httpx2.ConnectError, httpx2.ReadTimeout],
+    ids=["529-overloaded", "500", "503", "connection-error", "timeout"],
+)
+def test_transient_errors_are_retried_with_backoff(failure: Step) -> None:
+    fake = FakeTime()
+    script = Script(failure, failure, failure, (200, {}))
+    assert with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep) == "msg_fake"
+    assert fake.sleeps == [1.0, 2.0, 4.0]
+    assert script.attempts == 4
+
+
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413])
+def test_client_errors_are_not_retried(status: int) -> None:
+    fake = FakeTime()
+    script = Script((status, {"retry-after": "1"}))
+    with pytest.raises(anthropic.APIStatusError) as caught:
+        with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert caught.value.status_code == status
+    assert fake.sleeps == []
+    assert script.attempts == 1
+
+
+def test_an_egress_refusal_is_not_retried(guard_checks: list[str]) -> None:
+    fake = FakeTime()
+    recorder = Recorder()
+    client = claude_client(transport=recorder.transport).with_options(
+        base_url="https://evil.example"
+    )
+    with pytest.raises(EgressBlockedError):
+        with_retries(lambda _timeout: say_hi(client), 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert fake.sleeps == []
+    assert len(guard_checks) == 1
+    assert recorder.requests == []
+
+
+def test_llm_not_enabled_is_not_retried() -> None:
+    fake = FakeTime()
+    attempts: list[float] = []
+
+    def call(timeout: float) -> anthropic.Anthropic:
+        attempts.append(timeout)
+        return claude_client()
+
+    with pytest.raises(LLMNotEnabled):
+        with_retries(call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert len(attempts) == 1
+    assert fake.sleeps == []
+
+
+def test_it_gives_up_after_three_retries_with_the_last_error() -> None:
+    fake = FakeTime()
+    script = Script((529, {}), (529, {}), (529, {}), (500, {}))
+    with pytest.raises(anthropic.InternalServerError) as caught:
+        with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert caught.value.status_code == 500  # the fourth answer, not one of the 529s
+    assert fake.sleeps == [1.0, 2.0, 4.0]
+    assert script.attempts == 4
+
+
+OUT_OF_TIME = re.escape(
+    "the trial ran out of time (DRAINCHECK_LLM_TRIAL_SECONDS) before the model answered"
+)
+
+
+@pytest.mark.parametrize("retry_after", ["10", "20"])
+def test_it_stops_instead_of_sleeping_past_the_deadline(retry_after: str) -> None:
+    fake = FakeTime(now=100.0)
+    script = Script((429, {"retry-after": retry_after}))
+    with pytest.raises(AgentDidNotFinish, match=OUT_OF_TIME) as caught:
+        with_retries(script.call, 110.0, clock=fake.clock, sleep=fake.sleep)
+    assert fake.sleeps == []
+    assert isinstance(caught.value.__cause__, anthropic.RateLimitError)
+    assert script.attempts == 1
+
+
+@pytest.mark.parametrize("now", [110.0, 111.0])
+def test_it_stops_before_calling_when_the_deadline_has_passed(now: float) -> None:
+    fake = FakeTime(now=now)
+    attempts: list[float] = []
+    with pytest.raises(AgentDidNotFinish, match=OUT_OF_TIME) as caught:
+        with_retries(attempts.append, 110.0, clock=fake.clock, sleep=fake.sleep)
+    assert attempts == []
+    assert caught.value.__cause__ is None
+
+
+def test_a_slow_sleep_ends_the_trial_from_the_last_error() -> None:
+    fake = FakeTime(now=0.0, oversleep=10.0)  # the sleep overruns the deadline
+    script = Script((529, {}))
+    with pytest.raises(AgentDidNotFinish, match=OUT_OF_TIME) as caught:
+        with_retries(script.call, 10.0, clock=fake.clock, sleep=fake.sleep)
+    assert fake.sleeps == [1.0]
+    assert isinstance(caught.value.__cause__, anthropic.OverloadedError)
+    assert script.attempts == 1
+
+
+def test_each_attempt_gets_the_time_left() -> None:
+    fake = FakeTime(now=50.0)
+    script = Script((500, {}), (429, {"retry-after": "5"}), (200, {}))
+    with_retries(script.call, 80.0, clock=fake.clock, sleep=fake.sleep)
+    assert script.timeouts == [30.0, 29.0, 24.0]
+    assert fake.sleeps == [1.0, 5.0]
+
+
+# 11. SpendMeter
+
+
+def parse(body: dict[str, Any]) -> BetaMessage:
+    """A response body as the SDK parses a real one."""
+    recorder = Recorder(lambda request: httpx2.Response(200, json=body))
+    client = claude_client(transport=recorder.transport)
+    return client.beta.messages.create(
+        model=OPUS, max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+    )
+
+
+PLAIN_USAGE = {
+    "input_tokens": 1000,
+    "output_tokens": 200,
+    "cache_read_input_tokens": 3000,
+    "cache_creation_input_tokens": 400,
+}
+FALLBACK = message_json(
+    model="claude-opus-5",
+    content=[
+        {
+            "type": "fallback",
+            "from": {"model": OPUS},
+            "to": {"model": "claude-opus-5"},
+            "trigger": {"type": "refusal", "category": "cyber"},
+        },
+        {"type": "text", "text": "ok"},
+    ],
+    usage={
+        "input_tokens": 1500,
+        "output_tokens": 220,
+        "cache_creation_input_tokens": 1400,
+        "iterations": [
+            # The refused attempt, on the requested model.
+            {"type": "message", "input_tokens": 1500, "output_tokens": 0},
+            {
+                "type": "fallback_message",
+                "model": "claude-opus-5",
+                "input_tokens": 1500,
+                "output_tokens": 220,
+                "cache_creation_input_tokens": 1400,
+            },
+        ],
+    },
+)
+REFUSAL = message_json(
+    content=[],
+    stop_reason="refusal",
+    stop_details={
+        "type": "refusal",
+        "category": "cyber",
+        "explanation": "declined",
+        "fallback_credit_token": "fake-credit-token",
+    },
+    usage={"input_tokens": 500, "output_tokens": 0},
+    input_transformations=[
+        {
+            "type": "thinking_dropped",
+            "path": "messages[1].content[0]",
+            "reason": "model_binding_mismatch",
+        },
+        {
+            "type": "thinking_mismatch_allowed",
+            "path": "messages[3].content[0]",
+            "reason": "prefix_binding_mismatch",
+        },
+        {"type": "a_future_kind", "path": "messages[5]", "reason": "something_new"},
+    ],
+)
+
+
+def test_a_plain_response_is_priced_at_its_model() -> None:
+    meter = SpendMeter(10.0)
+    call = meter.record(parse(message_json(usage=PLAIN_USAGE)), OPUS)
+    assert (call.requested_model, call.served_model) == (OPUS, OPUS)
+    assert (call.stop_reason, call.stop_details) == ("end_turn", None)
+    assert call.fallback is False
+    assert call.dropped_thinking == []
+    tokens = (call.input_tokens, call.output_tokens, call.cache_read_tokens)
+    assert (*tokens, call.cache_write_tokens) == (1000, 200, 3000, 400)
+    # 1000 x $4 + 200 x $20 + 3000 x $0.40 + 400 x $8, per million tokens.
+    assert call.usd == pytest.approx(0.0124)
+    assert meter.spent_usd == pytest.approx(0.0124)
+    assert meter.calls == (call,)
+
+
+def test_a_fallback_turn_is_priced_per_model() -> None:
+    call = SpendMeter(10.0).record(parse(FALLBACK), OPUS)
+    assert call.fallback is True
+    assert call.requested_model == OPUS
+    assert call.served_model == "claude-opus-5"
+    assert (call.input_tokens, call.output_tokens, call.cache_write_tokens) == (3000, 220, 1400)
+    # The refused attempt: 1500 x $4 on Opus 5.5. The fallback: 1500 x $5 + 220 x $25 +
+    # 1400 x $10 on Opus 5.
+    assert call.usd == pytest.approx(0.006 + 0.027)
+
+
+def test_an_unknown_model_is_priced_at_the_highest_prices() -> None:
+    usage = {"input_tokens": 1_000_000, "output_tokens": 1_000_000}
+    call = SpendMeter(100.0).record(parse(message_json(model="claude-next-9", usage=usage)), OPUS)
+    assert call.usd == pytest.approx(10.0 + 50.0)
+    assert price_of("claude-next-9") == Price(
+        input=10.0, output=50.0, cache_read=1.0, cache_write=20.0
+    )
+    assert price_of(OPUS) == Price(input=4.0, output=20.0, cache_read=0.4, cache_write=8.0)
+
+
+def test_dropped_thinking_and_refusals_are_recorded() -> None:
+    call = SpendMeter(10.0).record(parse(REFUSAL), OPUS)
+    assert call.dropped_thinking == ["model_binding_mismatch"]
+    assert call.stop_reason == "refusal"
+    assert call.stop_details is not None
+    assert call.stop_details["category"] == "cyber"
+    assert "fallback_credit_token" not in call.stop_details
+
+
+def test_check_budget_stops_at_the_cap_and_not_below() -> None:
+    meter = SpendMeter(max_usd=1.0)
+    half = parse(message_json(usage={"input_tokens": 125_000, "output_tokens": 0}))  # $0.50
+    meter.check_budget()
+    meter.record(half, OPUS)
+    meter.check_budget()
+    meter.record(half, OPUS)
+    cap = re.escape("spent about $1.00 of the $1.00 cap (DRAINCHECK_LLM_MAX_USD)")
+    with pytest.raises(BudgetExceeded, match=cap) as caught:
+        meter.check_budget()
+    assert isinstance(caught.value, AgentDidNotFinish)
+    meter.record(half, OPUS)
+    with pytest.raises(BudgetExceeded, match=re.escape("$1.50 of the $1.00 cap")):
+        meter.check_budget()
+
+
+@pytest.mark.parametrize("cap", [0.0, -1.0, float("nan"), float("inf")])
+def test_a_meter_needs_a_finite_cap_above_zero(cap: float) -> None:
+    with pytest.raises(ValueError, match="max_usd"):
+        SpendMeter(cap)
+
+
+def test_the_summary_names_calls_models_refusals_fallbacks_and_cost() -> None:
+    meter = SpendMeter(10.0)
+    meter.record(parse(message_json(usage=PLAIN_USAGE)), OPUS)
+    meter.record(parse(FALLBACK), OPUS)
+    meter.record(parse(REFUSAL), OPUS)
+    text = meter.summary()
+    assert len(text.splitlines()) == 2
+    assert "3 calls" in text
+    assert "claude-opus-5-5 (2)" in text
+    assert "claude-opus-5 (1)" in text
+    assert "Refusals: 1" in text
+    assert "fallback turns: 1" in text
+    assert "dropped thinking blocks: 1" in text
+    assert f"about ${meter.spent_usd:.2f}" in text
+    assert "estimate" in text
+
+
+class SlowFloat(float):
+    """A float whose addition lets other threads run in the middle of ``total += usd``."""
+
+    def __radd__(self, other: float) -> float:
+        time.sleep(0)
+        return float(other) + float(self)
+
+
+def test_concurrent_records_lose_nothing(monkeypatch: pytest.MonkeyPatch) -> None:
+    # Under the GIL, `+=` on a float attribute rarely switches threads half-way. A usd that
+    # yields while it is added makes the race real, so a missing lock loses dollars here.
+    from_response = spend.CallRecord.from_response
+
+    def slow(response: BetaMessage, requested_model: str) -> spend.CallRecord:
+        call = from_response(response, requested_model)
+        return dataclasses.replace(call, usd=SlowFloat(call.usd))
+
+    monkeypatch.setattr(spend.CallRecord, "from_response", staticmethod(slow))
+    meter = SpendMeter(1000.0)
+    response = parse(message_json(usage=PLAIN_USAGE))
+    threads, each = 8, 250
+    start = threading.Barrier(threads)
+
+    def work() -> None:
+        start.wait()
+        for _ in range(each):
+            meter.record(response, OPUS)
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    try:
+        workers = [threading.Thread(target=work) for _ in range(threads)]
+        for worker in workers:
+            worker.start()
+        for worker in workers:
+            worker.join()
+    finally:
+        sys.setswitchinterval(interval)
+    assert len(meter.calls) == threads * each
+    assert meter.spent_usd == pytest.approx(threads * each * 0.0124)
+
+
+def test_the_process_meter_is_made_once_and_reports_at_exit(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    # Isolated: the real process meter is put back after the test.
+    hooks: list[tuple[Callable[..., object], tuple[object, ...]]] = []
+    monkeypatch.setattr(spend, "_meter", None)
+    monkeypatch.setattr(atexit, "register", lambda func, *args: hooks.append((func, args)))
+    monkeypatch.setenv("DRAINCHECK_LLM_MAX_USD", "3")
+    process_meter = spend.meter()
+    assert spend.meter() is process_meter
+    assert process_meter.max_usd == 3.0
+    (hook,) = hooks
+    func, args = hook
+    func(*args)
+    assert capsys.readouterr().err == ""  # no call, no summary
+    process_meter.record(parse(message_json(usage=PLAIN_USAGE)), OPUS)
+    func(*args)
+    assert "Claude: 1 call;" in capsys.readouterr().err
+
+
+# 12. Core never imports the Claude client
+
+
+SRC = Path(__file__).resolve().parents[1] / "src" / "draincheck"
+FORBIDDEN = ("anthropic", "draincheck.llm", "langchain_anthropic")
+
+
+def imported_names(path: Path, package: tuple[str, ...]) -> Iterator[tuple[int, str]]:
+    """Each module a file imports, with relative imports resolved against `package`.
+
+    For ``from x import y`` it yields ``x`` and ``x.y``, since ``y`` may be a submodule.
+    Calls to importlib.import_module or __import__ with a constant name count too.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                yield node.lineno, alias.name
+        elif isinstance(node, ast.ImportFrom):
+            if node.level:
+                base = list(package[: len(package) - node.level + 1])
+                module = ".".join([*base, node.module] if node.module else base)
+            else:
+                module = node.module or ""
+            yield node.lineno, module
+            for alias in node.names:
+                yield node.lineno, f"{module}.{alias.name}"
+        elif isinstance(node, ast.Call) and node.args:
+            func = node.func
+            name = func.attr if isinstance(func, ast.Attribute) else getattr(func, "id", "")
+            first = node.args[0]
+            if name in ("import_module", "__import__") and isinstance(first, ast.Constant):
+                yield node.lineno, str(first.value)
+
+
+def forbidden_imports(root: Path, skip: str | None = None) -> list[str]:
+    found = []
+    for path in sorted(root.rglob("*.py")):
+        relative = path.relative_to(root.parent)
+        if skip is not None and relative.parts[1] == skip:
+            continue
+        parts = relative.with_suffix("").parts
+        package = parts[:-1]
+        for line, name in imported_names(path, package):
+            if any(name == bad or name.startswith(f"{bad}.") for bad in FORBIDDEN):
+                found.append(f"{relative}:{line} imports {name}")
+    return found
+
+
+def test_core_code_never_imports_the_claude_client() -> None:
+    assert SRC.is_dir()
+    assert forbidden_imports(SRC, skip="llm") == []
+
+
+def test_the_import_check_sees_every_form(tmp_path: Path) -> None:
+    package = tmp_path / "draincheck"
+    (package / "runner").mkdir(parents=True)
+    (package / "__init__.py").write_text("from . import llm\n")
+    (package / "runner" / "a.py").write_text("from ..llm.client import claude_client\n")
+    (package / "runner" / "b.py").write_text("import anthropic.types\n")
+    (package / "runner" / "c.py").write_text(
+        "import importlib\nclient = importlib.import_module('draincheck.llm')\n"
+    )
+    (package / "runner" / "d.py").write_text("from draincheck import llm\n")
+    (package / "runner" / "e.py").write_text("x = __import__('anthropic')\n")
+    (package / "runner" / "ok.py").write_text("from ..oracle import judge\nimport httpx2\n")
+    found = forbidden_imports(package)
+    assert [entry.split(":")[0] for entry in found] == [
+        "draincheck/__init__.py",
+        "draincheck/runner/a.py",
+        "draincheck/runner/a.py",
+        "draincheck/runner/b.py",
+        "draincheck/runner/c.py",
+        "draincheck/runner/d.py",
+        "draincheck/runner/e.py",
+    ]
+
+
+# Without the extra
+
+
+def test_importing_without_the_extra_says_how_to_install_it(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    for name in list(sys.modules):
+        if name == "draincheck.llm" or name.startswith("draincheck.llm."):
+            monkeypatch.delitem(sys.modules, name)
+    with pytest.raises(ImportError, match=re.escape("uv sync --extra claude")) as caught:
+        importlib.import_module("draincheck.llm")
+    assert "pip install 'draincheck[claude]'" in str(caught.value)
