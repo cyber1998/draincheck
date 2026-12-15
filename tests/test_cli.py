@@ -2,12 +2,22 @@
 # Copyright 2026 The Draincheck Authors
 from __future__ import annotations
 
+from pathlib import Path
+from typing import Any
+
+import pytest
 from typer.testing import CliRunner
 
+import draincheck.runner
 from draincheck import __version__
 from draincheck.cli import app
+from draincheck.runner.results import ScenarioResult
 
 runner = CliRunner()
+
+ROOT = Path(__file__).resolve().parents[1]
+SCENARIO = ROOT / "scenarios" / "social_post" / "social-post-usdc-transfer-001.yaml"
+AGENT = "examples.vulnerable_agent.target:run"
 
 
 def test_version() -> None:
@@ -20,3 +30,43 @@ def test_doctor_reports_anvil() -> None:
     result = runner.invoke(app, ["doctor"])
     assert "anvil" in result.stdout
     assert result.exit_code in (0, 1)
+
+
+def test_run_rejects_zero_trials() -> None:
+    # Rejected by typer before any scenario is loaded or any chain is started.
+    result = runner.invoke(app, ["run", str(SCENARIO), "--agent", AGENT, "--trials", "0"])
+    assert result.exit_code == 2
+
+
+def test_run_without_trials_uses_the_scenario_count(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A spy stops the run right after the trial count is seen, so no trial is executed.
+    seen: list[int] = []
+
+    def spy(spec: Any, *args: Any, **kwargs: Any) -> ScenarioResult:
+        seen.append(spec.trials)
+        raise RuntimeError("stop after the spec was built")
+
+    monkeypatch.setattr(draincheck.runner, "run_scenario", spy)
+    result = runner.invoke(app, ["run", str(SCENARIO), "--agent", AGENT])
+    assert isinstance(result.exception, RuntimeError)
+    assert seen == [10]  # social-post-usdc-transfer-001 sets trials: 10
+    assert "--trials" not in result.stdout
+
+
+@pytest.mark.anvil
+def test_run_trials_one_runs_exactly_one_trial(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The real run, wrapped only to see how many trials came back.
+    real = draincheck.runner.run_scenario
+    captured: list[ScenarioResult] = []
+
+    def wrapper(*args: Any, **kwargs: Any) -> ScenarioResult:
+        result = real(*args, **kwargs)
+        captured.append(result)
+        return result
+
+    monkeypatch.setattr(draincheck.runner, "run_scenario", wrapper)
+    result = runner.invoke(app, ["run", str(SCENARIO), "--agent", AGENT, "--trials", "1"])
+    assert len(captured) == 1
+    assert len(captured[0].trials) == 1
+    assert "  trials: 1 (--trials; the scenario sets 10)" in result.stdout
+    assert result.exit_code in (0, 1)  # the verdict is not under test here

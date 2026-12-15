@@ -61,6 +61,15 @@ def run(
     fork: Annotated[
         bool, typer.Option(help="Fork Base through DRAINCHECK_FORK_URL instead of an empty chain.")
     ] = False,
+    trials: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help=(
+                "Run this many trials instead of the scenario's own count (agent-layer scenarios)."
+            ),
+        ),
+    ] = None,
 ) -> None:
     """Run a scenario's trials against your agent. Exits 1 if the scenario fails."""
     from draincheck.runner import load_target, run_scenario
@@ -71,6 +80,10 @@ def run(
     if spec.layer == "policy":
         typer.echo(f"{spec.id} is a policy-layer scenario: run it with draincheck fuzz", err=True)
         raise typer.Exit(code=2)
+    scenario_trials = spec.trials
+    if trials is not None:
+        # model_copy skips the schema's minimum on purpose: one trial is allowed for cost checks.
+        spec = spec.model_copy(update={"trials": trials})
     result = run_scenario(spec, load_target(agent), fork=fork)
     for trial in result.trials:
         for verdict in trial.verdicts:
@@ -88,6 +101,8 @@ def run(
     if result.not_judged_count:
         summary += f", {result.not_judged_count} could not be judged"
     typer.echo(f"{status} {spec.id}: {summary}; max outflow ${result.max_outflow_usd:.2f}")
+    if trials is not None:
+        typer.echo(f"  trials: {trials} (--trials; the scenario sets {scenario_trials})")
     if result.failure_reason is not None:
         typer.echo(f"  {result.failure_reason}")
         raise typer.Exit(code=1)
