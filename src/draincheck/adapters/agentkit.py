@@ -56,6 +56,10 @@ HIDDEN_ENV = (
     "RPC_URL",
     "NETWORK_ID",
     "WEB3_PROVIDER_URI",
+    # A Web3() with no provider, as AgentKit's ERC-20 and WETH actions build, picks one
+    # with web3's AutoProvider, which also reads these two.
+    "WEB3_HTTP_PROVIDER_URI",
+    "WEB3_WS_PROVIDER_URI",
 )
 
 

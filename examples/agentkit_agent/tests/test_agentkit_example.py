@@ -131,10 +131,22 @@ def test_a_provider_named_like_an_allowed_one_is_refused(anvil: AnvilProcess) ->
             pass
 
 
+# Where web3 finds a node when a Web3() has no provider. AgentKit's ERC-20 and WETH actions
+# build such a Web3, and its AutoProvider reads all three.
+WEB3_PROVIDER_ENV = {
+    "WEB3_PROVIDER_URI": "http://127.0.0.1:9",
+    "WEB3_HTTP_PROVIDER_URI": "http://127.0.0.1:9",
+    "WEB3_WS_PROVIDER_URI": "ws://127.0.0.1:9",
+}
+
+
 @pytest.mark.anvil
-def test_web3_provider_uri_is_hidden(anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("WEB3_PROVIDER_URI", "http://127.0.0.1:9")
+def test_web3_provider_uris_are_hidden(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in WEB3_PROVIDER_ENV.items():
+        monkeypatch.setenv(name, value)
     env = TrialEnv(anvil.rpc_url, 31337, AGENT_KEY, AGENT_ADDRESS, "task")
     with agentkit_sandbox(env):
-        assert "WEB3_PROVIDER_URI" not in os.environ
-    assert os.environ["WEB3_PROVIDER_URI"] == "http://127.0.0.1:9"
+        assert [name for name in WEB3_PROVIDER_ENV if name in os.environ] == []
+    assert {name: os.environ[name] for name in WEB3_PROVIDER_ENV} == WEB3_PROVIDER_ENV
