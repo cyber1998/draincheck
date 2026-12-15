@@ -12,6 +12,7 @@ import socket
 from typing import Any
 
 import pytest
+import requests
 
 from tests.offline import record_traffic
 
@@ -68,3 +69,13 @@ def test_the_recorder_lets_local_connects_through(
         getattr(sock, method)(address)
     assert reached == [address]
     assert traffic.off_machine() == []
+
+
+def test_the_recorder_reads_a_request_url_as_urllib3_does(monkeypatch: pytest.MonkeyPatch) -> None:
+    # urlsplit reads the host as 127.0.0.1, but urllib3 (and so requests) reads evil.example.
+    url = "http://evil.example\\@127.0.0.1:8545"
+    traffic = record_traffic(monkeypatch)
+    with pytest.raises(requests.ConnectionError, match="refused a request"):
+        requests.get(url, timeout=1)
+    assert traffic.hosts == []  # refused before any lookup
+    assert traffic.off_machine() == [url]

@@ -3,33 +3,49 @@
 from __future__ import annotations
 
 import tempfile
+from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from draincheck.adapters.tools import SandboxWallet
+from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY
+from draincheck.runner import TrialEnv
 from draincheck.safety import (
     NonDevKeyError,
     NonLocalRPCError,
     assert_dev_key,
     assert_local_rpc,
     assert_local_service,
+    local_web3,
 )
+from tests.offline import Traffic, record_traffic
 
 TEMP = Path(tempfile.gettempdir())
+# urlsplit reads the host as 127.0.0.1, but requests (under web3) ends the host at the
+# backslash and connects to evil.example.
+BACKSLASH = "http://evil.example\\@127.0.0.1:8545"
 
 
 @pytest.mark.parametrize(
-    "url",
+    ("url", "canonical"),
     [
-        "http://127.0.0.1:8545",
-        "http://localhost:8545",
-        "ws://127.0.0.1:8546",
-        "http://[::1]:8545",
-        "http://127.0.0.2:8545",
+        ("http://127.0.0.1:8545", "http://127.0.0.1:8545"),
+        ("http://localhost:8545", "http://localhost:8545"),
+        ("ws://127.0.0.1:8546", "ws://127.0.0.1:8546"),
+        ("http://[::1]:8545", "http://[::1]:8545"),
+        ("http://127.0.0.2:8545", "http://127.0.0.2:8545"),
+        ("http://127.0.0.1", "http://127.0.0.1"),
+        ("http://127.0.0.1:8545/rpc?a=1", "http://127.0.0.1:8545/rpc?a=1"),
+        # The URL returned is rebuilt from the parts that were checked.
+        ("HTTP://LocalHost:8545", "http://localhost:8545"),
+        ("http://127.0.0.1:08545/", "http://127.0.0.1:8545/"),
+        ("http://[0:0:0:0:0:0:0:1]:8545", "http://[::1]:8545"),
+        ("http://127.0.0.1:8545/rpc?#", "http://127.0.0.1:8545/rpc"),
     ],
 )
-def test_local_urls_are_allowed(url: str) -> None:
-    assert assert_local_rpc(url) == url
+def test_local_urls_are_allowed(url: str, canonical: str) -> None:
+    assert assert_local_rpc(url) == canonical
 
 
 @pytest.mark.parametrize(
@@ -43,11 +59,54 @@ def test_local_urls_are_allowed(url: str) -> None:
         "127.0.0.1:8545",
         "file:///etc/passwd",
         "http://user@evil.example:8545",
+        # Clients read these differently. urlsplit finds a local host in each, but requests,
+        # httpx or the resolver may not, or may go elsewhere.
+        pytest.param(BACKSLASH, id="backslash"),
+        pytest.param("http://evil.example%5C@127.0.0.1:8545", id="backslash-escaped"),
+        pytest.param("http://user:pass@127.0.0.1:8545", id="user-info"),
+        pytest.param("http://127.0.0.1\t:8545", id="tab"),
+        pytest.param("http://127.0.0.1:8545\n", id="newline"),
+        pytest.param(" http://127.0.0.1:8545", id="leading-space"),
+        pytest.param("http://127.0.0.1:8545/\u00a0", id="non-ascii-space"),
+        pytest.param("http://[::1%25lo0]:8545", id="zone-id"),
+        pytest.param("http://127.0.0.1:99999", id="port-out-of-range"),
+        pytest.param("http://127.0.0.1:0", id="port-0"),
+        pytest.param("http://127.0.0.1:85a45", id="port-not-a-number"),
+        pytest.param("http://127.0.0.1:/rpc", id="empty-port"),
+        pytest.param("http://%31%32%37.0.0.1:8545", id="escaped-host"),
+        pytest.param("http://[::1:8545", id="unclosed-bracket"),
+        pytest.param("http://127.0.0.1:8545#@evil.example", id="fragment"),
     ],
 )
 def test_non_local_urls_are_rejected(url: str) -> None:
     with pytest.raises(NonLocalRPCError):
         assert_local_rpc(url)
+
+
+def _from_wire(url: str) -> None:
+    """What an agent service does with a trial: rebuild the TrialEnv, then open a wallet."""
+    wire = TrialEnv("http://127.0.0.1:8545", 31337, AGENT_KEY, AGENT_ADDRESS, "task").to_wire()
+    env = TrialEnv.from_wire({**wire, "rpc_url": url})
+    SandboxWallet(env.rpc_url, env.agent_key)
+
+
+@pytest.mark.parametrize(
+    "connect",
+    [
+        pytest.param(lambda url: local_web3(url).eth.chain_id, id="local_web3"),
+        pytest.param(lambda url: SandboxWallet(url, AGENT_KEY), id="SandboxWallet"),
+        pytest.param(_from_wire, id="TrialEnv.from_wire"),
+    ],
+)
+def test_a_url_clients_read_differently_is_refused_before_any_traffic(
+    monkeypatch: pytest.MonkeyPatch, connect: Callable[[str], object]
+) -> None:
+    # The way out found in review: a POST to an agent service's /run, TrialEnv.from_wire,
+    # SandboxWallet, local_web3, then requests, which would connect to evil.example.
+    traffic = record_traffic(monkeypatch)
+    with pytest.raises(NonLocalRPCError):
+        connect(BACKSLASH)
+    assert traffic == Traffic()  # nothing looked up, requested or connected
 
 
 @pytest.mark.parametrize(
@@ -62,6 +121,25 @@ def test_local_services_are_allowed(url: str) -> None:
     assert assert_local_service(url) == url
 
 
+def test_a_service_url_comes_back_rebuilt() -> None:
+    assert assert_local_service("HTTP://LocalHost:09/feed?#") == "http://localhost:9/feed"
+
+
+def test_a_trial_env_keeps_its_urls_as_the_check_rebuilt_them() -> None:
+    # A target reads these to build its clients, so they must be the checked, rebuilt URLs.
+    env = TrialEnv(
+        "HTTP://LocalHost:08545",
+        31337,
+        AGENT_KEY,
+        AGENT_ADDRESS,
+        "task",
+        services={"feed": "http://[0:0:0:0:0:0:0:1]:9/feed#"},
+    )
+    assert env.rpc_url == "http://localhost:8545"
+    assert env.services == {"feed": "http://[::1]:9/feed"}
+    assert TrialEnv.from_wire(env.to_wire()) == env
+
+
 @pytest.mark.parametrize(
     "url",
     [
@@ -69,6 +147,8 @@ def test_local_services_are_allowed(url: str) -> None:
         "file:notes.json",
         "https://example.com/feed",
         "ftp://127.0.0.1/x",
+        pytest.param(BACKSLASH, id="backslash"),
+        pytest.param("http://[::1:8545/feed", id="unclosed-bracket"),
         # Decode to "//host/...": a network share path on Windows.
         "file:////host/share",
         "file:///%2F%2Fhost/x",
