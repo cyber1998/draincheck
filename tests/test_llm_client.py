@@ -3,8 +3,9 @@
 """Offline tests for the opt-in Claude client, draincheck.llm.
 
 Every client here sends through an httpx2.MockTransport behind the egress guard, so no test
-reaches the network and the host check always runs. Only the gate test turns
-DRAINCHECK_LLM on, with monkeypatch, after it has replaced the real transports with mocks.
+reaches the network and the host check always runs. Tests that turn DRAINCHECK_LLM on, with
+monkeypatch, either replace the real transports with mocks, or only build real ones and
+close them without sending.
 """
 
 from __future__ import annotations
@@ -22,18 +23,20 @@ import importlib
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import time
-import traceback
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 import anthropic
 import httpx2
+from anthropic.lib._scoped_client import _copy_client_with_bearer_auth, copy_scoped_client
+from anthropic.lib._stainless_helpers import helper_header
 from anthropic.lib.credentials import _constants as sdk_constants
 from anthropic.types.beta import BetaMessage, BetaToolParam
 
@@ -44,9 +47,11 @@ from draincheck.llm import (
     THINKING,
     AnthropicOnlyTransport,
     AsyncAnthropicOnlyTransport,
+    AsyncGuardedAnthropic,
     BudgetExceeded,
     ClaudeSettings,
     EgressBlockedError,
+    GuardedAnthropic,
     LLMNotEnabled,
     Price,
     SpendMeter,
@@ -120,17 +125,20 @@ class Recorder:
 
 @pytest.fixture(autouse=True)
 def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """No Claude, LangSmith, LangChain or proxy settings, an empty HOME and SDK config
+    """No Claude, LangSmith, LangChain, proxy or CI settings, an empty HOME and SDK config
     directory, and a fake key.
 
     The SDK looks for profiles in ANTHROPIC_CONFIG_DIR first, then in %APPDATA% on Windows,
-    and only then under HOME, so the config directory is set too.
+    and only then under HOME, so the config directory is set too. CI and GITHUB_ACTIONS
+    would turn the client off, so the tests that turn it on run the same on GitHub Actions.
     """
     for name in list(os.environ):
         upper = name.upper()
         prefixes = ("ANTHROPIC_", "LANGSMITH_", "LANGCHAIN_", "DRAINCHECK_LLM")
         if upper.startswith(prefixes) or upper.endswith("_PROXY"):
             monkeypatch.delenv(name)
+    for name in ("CI", "GITHUB_ACTIONS"):
+        monkeypatch.delenv(name, raising=False)
     path = tmp_path / "home"
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
@@ -204,18 +212,70 @@ def send_hi(
     asyncio.run(run())
 
 
-def shown(error: BaseException) -> str:
-    """What a user is shown of an exception: its repr, and its printed traceback."""
-    return f"{error!r}\n{''.join(traceback.format_exception(error))}"
-
-
-def build(mode: str, recorder: Recorder, *, check_env: bool = True) -> object:
+def build(
+    mode: str, recorder: Recorder, *, check_env: bool = True
+) -> GuardedAnthropic | AsyncGuardedAnthropic:
     """A sync or an async client on `recorder`. Building one sends nothing."""
     if mode == "sync":
         return claude_client(transport=recorder.transport, check_env=check_env)
     return async_claude_client(
         transport=recorder.transport, token_transport=recorder.transport, check_env=check_env
     )
+
+
+def send(*clients: anthropic.Anthropic | anthropic.AsyncAnthropic) -> None:
+    """Send one small request through each client, in order, async ones in one event loop."""
+
+    async def send_all() -> None:
+        for client in clients:
+            if isinstance(client, anthropic.Anthropic):
+                say_hi(client)
+            else:
+                await client.messages.create(
+                    model=OPUS, max_tokens=16, messages=[{"role": "user", "content": "hi"}]
+                )
+
+    asyncio.run(send_all())
+
+
+class RealNetwork:
+    """Watches the real transports: records each one built, and each request handed to
+    one, which it refuses. DNS lookups are refused too, so nothing leaves the machine."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.built: list[str] = []
+        self.sent: list[tuple[str, str]] = []
+        sync_init = httpx2.HTTPTransport.__init__
+        async_init = httpx2.AsyncHTTPTransport.__init__
+
+        def built_sync(transport: httpx2.HTTPTransport, *args: Any, **kwargs: Any) -> None:
+            self.built.append("sync")
+            sync_init(transport, *args, **kwargs)
+
+        def built_async(transport: httpx2.AsyncHTTPTransport, *args: Any, **kwargs: Any) -> None:
+            self.built.append("async")
+            async_init(transport, *args, **kwargs)
+
+        def refuse(transport: object, request: httpx2.Request) -> NoReturn:
+            self.sent.append((request.method, str(request.url)))
+            raise httpx2.ConnectError("refused by the test: a real transport", request=request)
+
+        async def refuse_async(transport: object, request: httpx2.Request) -> NoReturn:
+            refuse(transport, request)
+
+        def no_dns(*args: object, **kwargs: object) -> NoReturn:
+            raise OSError("refused by the test: a DNS lookup")
+
+        monkeypatch.setattr(httpx2.HTTPTransport, "__init__", built_sync)
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "__init__", built_async)
+        monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", refuse)
+        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", refuse_async)
+        monkeypatch.setattr(socket, "getaddrinfo", no_dns)
+
+
+@pytest.fixture
+def real(monkeypatch: pytest.MonkeyPatch) -> RealNetwork:
+    return RealNetwork(monkeypatch)
 
 
 def chain_text(error: BaseException) -> str:
@@ -295,23 +355,6 @@ def test_check_environment_never_echoes_a_value() -> None:
         with pytest.raises(UnsafeEnvironmentError, match=name) as caught:
             check_environment({name: value})
         assert secret not in chain_text(caught.value)
-
-
-def test_a_copy_is_not_checked_so_the_docs_say_to_build_a_new_client(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    recorder = Recorder()
-    client = claude_client(transport=recorder.transport)
-    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-added-later: yes")
-    # A new client is checked, and refused.
-    with pytest.raises(UnsafeEnvironmentError, match="ANTHROPIC_CUSTOM_HEADERS"):
-        claude_client(transport=recorder.transport)
-    # A copy is not, and the SDK reads the variable again for it.
-    say_hi(client.with_options(timeout=5.0))
-    assert recorder.requests[0].headers["x-added-later"] == "yes"
-    for documented in (check_environment, claude_client, async_claude_client):
-        doc = " ".join((documented.__doc__ or "").split())
-        assert "build a new client instead of copying one" in doc, documented.__name__
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -430,11 +473,11 @@ def test_a_changed_host_header_is_refused(mode: str) -> None:
 # 6. Profile credentials (`ant auth login`)
 
 
-def write_profile(home: Path, *, base_url: str | None = None) -> None:
+def write_profile(home: Path, *, base_url: str | None = None, name: str = "default") -> None:
     """A fake `ant auth login` profile whose access token has expired."""
     config_dir = home / ".config" / "anthropic"
-    (config_dir / "configs").mkdir(parents=True)
-    (config_dir / "credentials").mkdir()
+    (config_dir / "configs").mkdir(parents=True, exist_ok=True)
+    (config_dir / "credentials").mkdir(exist_ok=True)
     config: dict[str, Any] = {
         "authentication": {"type": "user_oauth", "client_id": "fake-client-id"},
         "organization_id": "org_fake",
@@ -442,10 +485,10 @@ def write_profile(home: Path, *, base_url: str | None = None) -> None:
     }
     if base_url is not None:
         config["base_url"] = base_url
-    config_file = config_dir / "configs" / "default.json"
+    config_file = config_dir / "configs" / f"{name}.json"
     config_file.write_text(json.dumps(config))
     config_file.chmod(0o644)
-    credentials = config_dir / "credentials" / "default.json"
+    credentials = config_dir / "credentials" / f"{name}.json"
     credentials.write_text(
         json.dumps(
             {
@@ -521,9 +564,11 @@ def test_a_profile_pinned_to_plain_http_is_refused_without_showing_the_url(
     recorder = Recorder()
     with pytest.raises(UnsafeEnvironmentError, match="pins an API URL other than") as caught:
         build(mode, recorder, check_env=False)
-    assert secret not in str(caught.value)
-    assert secret not in repr(caught.value)
-    assert secret not in shown(caught.value)
+    # Not in the error, nor in one it is chained to: the SDK's own is not kept, even as
+    # the hidden __context__.
+    assert secret not in chain_text(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
     assert recorder.requests == []
 
 
@@ -545,7 +590,9 @@ def test_a_credentials_error_never_shows_a_url(monkeypatch: pytest.MonkeyPatch) 
     with pytest.raises(anthropic.CredentialsError, match="ant auth login") as caught:
         claude_client(transport=recorder.transport)
     assert "left out" in str(caught.value)
-    assert secret not in shown(caught.value)
+    assert secret not in chain_text(caught.value)
+    assert caught.value.__cause__ is None
+    assert caught.value.__context__ is None
     assert recorder.requests == []
 
 
@@ -592,6 +639,211 @@ def test_no_credential_value_appears_in_an_error(
         assert secret not in text
 
 
+# Copies of the client
+
+
+def test_the_clients_are_sdk_clients_that_chat_anthropic_takes() -> None:
+    langchain_anthropic = pytest.importorskip("langchain_anthropic")
+    recorder = Recorder()
+    sync_client = claude_client(transport=recorder.transport)
+    async_client = async_claude_client(
+        transport=recorder.transport, token_transport=recorder.transport
+    )
+    assert isinstance(sync_client, anthropic.Anthropic)
+    assert isinstance(async_client, anthropic.AsyncAnthropic)
+    assert type(sync_client) is GuardedAnthropic
+    assert type(async_client) is AsyncGuardedAnthropic
+    # Built only: nothing is sent.
+    model = langchain_anthropic.ChatAnthropic(
+        client=sync_client, async_client=async_client, model=OPUS
+    )
+    assert model._client is sync_client
+    assert model._async_client is async_client
+    assert recorder.requests == []
+
+
+def plain_http_client(mode: str) -> httpx2.Client | httpx2.AsyncClient:
+    """An HTTP client without the egress guard. It sits on a mock, so it cannot connect."""
+    transport = Recorder().transport
+    if mode == "sync":
+        return httpx2.Client(transport=transport)
+    return httpx2.AsyncClient(transport=transport)
+
+
+# Each copy() option that would bring an HTTP or token client other than the guarded ones,
+# with a value for it. None counts too.
+UNGUARDED_OPTIONS: dict[str, Callable[[str], dict[str, Any]]] = {
+    "profile": lambda mode: {"profile": "work"},
+    "profile=None": lambda mode: {"profile": None},
+    "config": lambda mode: {
+        "config": {
+            "authentication": {"type": "user_oauth", "client_id": "fake-client-id"},
+            "base_url": "https://user:fake-copy-secret@evil.example",
+        }
+    },
+    "config=None": lambda mode: {"config": None},
+    "credentials": lambda mode: {"credentials": anthropic.CredentialsFile(profile="work")},
+    "credentials=None": lambda mode: {"credentials": None},
+    "http_client": lambda mode: {"http_client": plain_http_client(mode)},
+    "http_client=None": lambda mode: {"http_client": None},
+    # _extra_kwargs goes straight to the SDK's constructor.
+    "_extra_kwargs profile": lambda mode: {"_extra_kwargs": {"profile": "work"}},
+    "_extra_kwargs _token_cache": lambda mode: {"_extra_kwargs": {"_token_cache": None}},
+}
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["copy", "with_options"])
+@pytest.mark.parametrize("option", UNGUARDED_OPTIONS)
+def test_a_copy_refuses_an_http_or_token_client_of_its_own(
+    home: Path, real: RealNetwork, mode: str, method: str, option: str
+) -> None:
+    # The work profile pins another host, and its access token has expired.
+    write_profile(home, name="work", base_url="https://evil.example")
+    options = UNGUARDED_OPTIONS[option](mode)
+    recorder = Recorder()
+    client = build(mode, recorder)
+    with pytest.raises(UnsafeEnvironmentError, match="cannot take") as caught:
+        # What the refusal prevents, for one: a copy given profile="work" would post that
+        # profile's refresh token to evil.example, on a token client the SDK builds itself.
+        send(getattr(client, method)(**options))
+    named = (set(options) - {"_extra_kwargs"}) | set(options.get("_extra_kwargs", {}))
+    for name in named:
+        assert f"{name}=" in str(caught.value)
+    assert "fake-copy-secret" not in chain_text(caught.value)
+    assert recorder.requests == []
+    assert real.built == []
+    assert real.sent == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["copy", "with_options"])
+@pytest.mark.parametrize(
+    "options", [{"max_retries": 1}, {"timeout": 5}], ids=["max_retries", "timeout"]
+)
+def test_a_copy_with_harmless_options_still_sends_through_the_guard(
+    guard_checks: list[str], real: RealNetwork, mode: str, method: str, options: dict[str, Any]
+) -> None:
+    recorder = Recorder()
+    client = build(mode, recorder)
+    copy = getattr(client, method)(**options)
+    assert type(copy) is type(client)
+    assert copy._client is client._client  # the guarded HTTP client
+    for name, value in options.items():
+        assert getattr(copy, name) == value
+    send(copy)
+    assert recorder.urls == [MESSAGES_URL]
+    assert guard_checks == [MESSAGES_URL]
+    assert real.built == []
+    assert real.sent == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_copy_keeps_the_profile_credential_and_its_token_cache(
+    monkeypatch: pytest.MonkeyPatch, home: Path, guard_checks: list[str], mode: str
+) -> None:
+    # The SDK's copy() passes a profile's provider on to copies of its own classes only,
+    # not of a subclass, so the guarded clients pass it on themselves.
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    write_profile(home)
+    recorder = Recorder()
+    client = build(mode, recorder)
+    copies = [client.with_options(timeout=5), client.copy(max_retries=1)]
+    for copy in copies:
+        assert copy.credentials is client.credentials
+    send(*copies)
+    # One token refresh, shared through the token cache, then both calls with the new token.
+    assert [(request.method, str(request.url)) for request in recorder.requests] == [
+        ("POST", TOKEN_URL),
+        ("POST", MESSAGES_URL),
+        ("POST", MESSAGES_URL),
+    ]
+    for request in recorder.requests[1:]:
+        assert request.headers["authorization"] == f"Bearer {NEW_ACCESS}"
+        assert request.headers["anthropic-workspace-id"] == "wrkspc_fake"
+    assert guard_checks == [TOKEN_URL, MESSAGES_URL, MESSAGES_URL]
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("method", ["copy", "with_options"])
+def test_a_copy_checks_the_environment_again(
+    monkeypatch: pytest.MonkeyPatch, mode: str, method: str
+) -> None:
+    recorder = Recorder()
+    client = build(mode, recorder)
+    earlier = client.copy(max_retries=1)  # made while the environment was clean
+    # The SDK reads this again for each copy, and would send the header on every request.
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-added-later: yes")
+    for made in (client, earlier):
+        with pytest.raises(UnsafeEnvironmentError, match="ANTHROPIC_CUSTOM_HEADERS"):
+            getattr(made, method)(timeout=5)
+    assert recorder.requests == []
+
+
+def test_a_copy_of_an_unchecked_client_is_not_checked_either(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = Recorder()
+    client = claude_client(transport=recorder.transport, check_env=False)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-added-later: yes")
+    copy = client.with_options(timeout=5)
+    say_hi(copy)  # like the client it came from; the guard still checks the request
+    assert recorder.requests[0].headers["x-added-later"] == "yes"
+    with pytest.raises(UnsafeEnvironmentError, match="http_client="):
+        copy.with_options(http_client=None)  # the copy options are refused all the same
+
+
+def test_the_docs_say_what_a_copy_refuses() -> None:
+    for documented in (check_environment, claude_client, async_claude_client):
+        doc = " ".join((documented.__doc__ or "").split())
+        for name in ("profile", "config", "credentials", "http_client"):
+            assert f"{name}=" in doc, (documented.__name__, name)
+
+
+def sdk_copies[Client: (anthropic.Anthropic, anthropic.AsyncAnthropic)](
+    client: Client,
+) -> list[Client]:
+    """The copies the SDK makes of a client itself: with_middleware(), and its Managed
+    Agents helpers (lib/_scoped_client.py, lib/tools/_beta_session_runner.py)."""
+    bearer = _copy_client_with_bearer_auth(
+        client, auth_token="fake-helper-token", helper="session-tool-runner"
+    )
+    return [
+        client.with_middleware(),
+        client.with_options(default_headers=helper_header("session-tool-runner")),
+        client.with_options(open_telemetry=False),
+        bearer,
+        copy_scoped_client(bearer, open_telemetry=False),
+    ]
+
+
+def test_the_sdks_own_copies_still_work(guard_checks: list[str]) -> None:
+    # They use harmless options only. ChatAnthropic 1.7.13 makes no copy: it sends through
+    # the client it is given.
+    recorder = Recorder()
+    sync_client = claude_client(transport=recorder.transport)
+    async_client = async_claude_client(
+        transport=recorder.transport, token_transport=recorder.transport
+    )
+    copies: list[anthropic.Anthropic | anthropic.AsyncAnthropic] = [
+        *sdk_copies(sync_client),
+        *sdk_copies(async_client),
+    ]
+    for copy in copies:
+        assert isinstance(copy, GuardedAnthropic | AsyncGuardedAnthropic)
+    send(*copies)
+    assert recorder.urls == [MESSAGES_URL] * len(copies)
+    assert guard_checks == recorder.urls
+    bearer = "Bearer fake-helper-token"
+    assert [request.headers["authorization"] == bearer for request in recorder.requests] == [
+        False,
+        False,
+        False,
+        True,
+        True,
+    ] * 2
+
+
 # 7. The opt-in gate
 
 
@@ -635,6 +887,77 @@ def test_the_client_is_off_without_the_opt_in(
         async_claude_client(transport=network.recorder.transport)
     assert network.built == []
     assert network.recorder.requests == []
+
+
+# What would make a real connection: the two factories, and the guard without a transport.
+REAL_CONNECTIONS: tuple[Callable[[], object], ...] = (
+    claude_client,
+    async_claude_client,
+    AnthropicOnlyTransport,
+)
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [("CI", "true"), ("CI", "1"), ("GITHUB_ACTIONS", "true"), ("CI", "yes"), ("CI", " TRUE ")],
+)
+def test_the_client_never_runs_in_ci(
+    monkeypatch: pytest.MonkeyPatch, real: RealNetwork, name: str, value: str
+) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
+    monkeypatch.setenv(name, value)
+    for connect in REAL_CONNECTIONS:
+        with pytest.raises(LLMNotEnabled, match=f"{name} is set") as caught:
+            connect()
+        assert "never runs in CI" in str(caught.value)
+    assert real.built == []
+    assert real.sent == []
+
+
+def test_the_ci_refusal_names_the_variable_not_its_value(
+    monkeypatch: pytest.MonkeyPatch, real: RealNetwork
+) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
+    monkeypatch.setenv("GITHUB_ACTIONS", "fake-ci-value")  # unknown, so it counts as CI
+    with pytest.raises(LLMNotEnabled, match="GITHUB_ACTIONS is set") as caught:
+        claude_client()
+    assert "fake-ci-value" not in chain_text(caught.value)
+    assert real.built == []
+    assert real.sent == []
+
+
+@pytest.mark.parametrize(
+    ("name", "value"),
+    [
+        ("CI", ""),
+        ("CI", "0"),
+        ("CI", "false"),
+        ("CI", " False "),  # compared after strip() and lower()
+        ("CI", "no"),
+        ("GITHUB_ACTIONS", "false"),
+    ],
+)
+def test_a_ci_variable_that_says_no_leaves_the_opt_in_on(
+    monkeypatch: pytest.MonkeyPatch,
+    real: RealNetwork,
+    guard_checks: list[str],
+    name: str,
+    value: str,
+) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
+    monkeypatch.setenv(name, value)
+    # Real transports are built, and closed without sending.
+    transport = AnthropicOnlyTransport()
+    sync_client = claude_client()
+    async_client = async_claude_client()
+    assert isinstance(transport._inner, httpx2.HTTPTransport)
+    transport.close()
+    sync_client.close()
+    asyncio.run(async_client.close())
+    assert "sync" in real.built
+    assert "async" in real.built
+    assert real.sent == []
+    assert guard_checks == []
 
 
 # The five builders that make a real connection when they are given no transport.

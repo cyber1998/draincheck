@@ -5,8 +5,8 @@
 This is the only Draincheck code that may connect outside the machine, and only to
 https://api.anthropic.com:443, with your own credentials (``ant auth login``, or
 ANTHROPIC_API_KEY). It stays off until you set DRAINCHECK_LLM=1: a run then sends the
-agent's system prompt, task, tool definitions and tool results to Anthropic. CI never
-sets it.
+agent's system prompt, task, tool definitions and tool results to Anthropic. It never runs
+in CI: a CI or GITHUB_ACTIONS variable keeps it off.
 
 Core Draincheck (runner, oracle, CLI, adapters) never imports this package; only the
 example agent and the tests do. It needs the ``claude`` extra:
@@ -23,6 +23,8 @@ except ImportError as err:  # pragma: no cover - only without the extra
     ) from err
 
 from draincheck.llm.client import (
+    AsyncGuardedAnthropic,
+    GuardedAnthropic,
     async_claude_client,
     claude_client,
     credential_kwargs,
@@ -62,10 +64,12 @@ __all__ = [
     "THINKING",
     "AnthropicOnlyTransport",
     "AsyncAnthropicOnlyTransport",
+    "AsyncGuardedAnthropic",
     "BudgetExceeded",
     "CallRecord",
     "ClaudeSettings",
     "EgressBlockedError",
+    "GuardedAnthropic",
     "LLMNotEnabled",
     "Price",
     "SpendMeter",

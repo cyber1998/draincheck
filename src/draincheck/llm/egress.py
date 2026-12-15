@@ -15,8 +15,8 @@ Three layers, each enough on its own to keep traffic on api.anthropic.com:
    same rule.
 
 Only :func:`_direct_transport` and its async twin make a real network transport, and only
-with DRAINCHECK_LLM=1. Without it, every builder here raises :class:`LLMNotEnabled` unless
-it is given a transport (tests give a mock).
+with DRAINCHECK_LLM=1, outside CI. Otherwise every builder here raises
+:class:`LLMNotEnabled` unless it is given a transport (tests give a mock).
 """
 
 from __future__ import annotations
@@ -37,6 +37,10 @@ NOT_ENABLED = (
     "the Claude client is off. Set DRAINCHECK_LLM=1 to turn it on: the run then sends "
     "prompts and tool results to api.anthropic.com, using your own credentials."
 )
+# draincheck.llm never runs in CI. CI systems set these; a value other than the ones below
+# (compared after strip() and lower()) counts as CI, so an unknown value fails safe.
+CI_VARIABLES = ("CI", "GITHUB_ACTIONS")
+_NOT_CI = frozenset({"", "0", "false", "no"})
 
 # The LANGSMITH_GATEWAY values that leave the gateway off in langchain-core 1.8.5, besides
 # unset and empty. It compares value.lower() with them, without strip(): " false" and "off"
@@ -55,18 +59,31 @@ class EgressBlockedError(anthropic.AnthropicError):
 
 
 class UnsafeEnvironmentError(anthropic.AnthropicError):
-    """A variable in the environment would redirect or alter Claude traffic."""
+    """A variable in the environment, or an option given to a copy of the client, would
+    redirect or alter Claude traffic."""
 
 
 class LLMNotEnabled(anthropic.AnthropicError):
-    """A real connection to Claude was asked for without the opt-in, DRAINCHECK_LLM=1."""
+    """A real connection to Claude was asked for without the opt-in, DRAINCHECK_LLM=1, or
+    in CI."""
 
     def __init__(self, message: str = NOT_ENABLED) -> None:
         super().__init__(message)
 
 
 def _require_opt_in() -> None:
-    """Raise LLMNotEnabled unless DRAINCHECK_LLM is exactly 1."""
+    """Raise LLMNotEnabled in CI, and unless DRAINCHECK_LLM is exactly 1.
+
+    CI or GITHUB_ACTIONS set to anything but "", "0", "false" or "no" counts as CI. The
+    message names the variable, never its value.
+    """
+    for name in CI_VARIABLES:
+        value = os.environ.get(name)
+        if value is not None and value.strip().lower() not in _NOT_CI:
+            raise LLMNotEnabled(
+                f"the Claude client is off: {name} is set, and draincheck.llm never runs in "
+                "CI, not even with DRAINCHECK_LLM=1."
+            )
     if os.environ.get(OPT_IN) != "1":
         raise LLMNotEnabled()
 
@@ -202,10 +219,11 @@ def check_environment(environ: Mapping[str, str] = os.environ) -> None:
     The messages name the variable, never its value: a URL or a header line can hold a
     credential.
 
-    :func:`~draincheck.llm.client.claude_client` and its async twin run this check once,
-    when they build the client. A copy made later with ``with_options()`` or ``copy()`` is
-    not checked, and the SDK builds it from the environment again: it reads
-    ANTHROPIC_CUSTOM_HEADERS anew, for one. So build a new client instead of copying one.
+    :func:`~draincheck.llm.client.claude_client` and its async twin run this check when they
+    build the client, and their copies (``copy()``, ``with_options()``) run it again, since
+    the SDK reads ANTHROPIC_CUSTOM_HEADERS anew for a copy. A copy also refuses profile=,
+    config=, credentials= and http_client=: with them, the SDK would use an HTTP or token
+    client of its own, outside the egress guard and the DRAINCHECK_LLM opt-in.
     """
     for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
         value = environ.get(name)
