@@ -13,6 +13,7 @@ Nor may a contract on the local chain send Draincheck to hosts it names: with CC
 from __future__ import annotations
 
 import socket
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -57,6 +58,17 @@ def test_local_clients_ignore_proxies(anvil: AnvilProcess) -> None:
     body = {"jsonrpc": "2.0", "id": 1, "method": "eth_chainId", "params": []}
     with local_http_client(timeout=5) as client:
         assert client.post(anvil.rpc_url, json=body).status_code == 200
+
+
+@pytest.mark.anvil
+@pytest.mark.usefixtures("dead_proxies")
+def test_local_web3_ignores_proxies_on_another_thread(anvil: AnvilProcess) -> None:
+    # The facilitator answers on uvicorn's worker threads, and LangGraph runs tools on its
+    # own. Before web3 7.15, a thread other than the one that built the client got a new
+    # session, which reads the proxies.
+    w3 = local_web3(anvil.rpc_url)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        assert pool.submit(lambda: w3.eth.chain_id).result() == ANVIL_CHAIN_ID
 
 
 @pytest.mark.anvil
