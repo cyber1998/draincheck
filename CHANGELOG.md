@@ -227,3 +227,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (for example a commit message with a link). It now treats a command as chain-related
   only when it runs a Foundry tool, passes an RPC flag, sends an `eth_` method or builds
   a web3 provider.
+
+### Security
+
+- The AgentKit example (`examples/agentkit_agent`, its own uv project) locked
+  cryptography 45.0.7, PyNaCl 1.5.0 and paramiko 3.5.1, all with published advisories.
+  It now locks cryptography 51.0.1, PyNaCl 1.6.2 and paramiko 5.1.0, through two uv
+  overrides for pins AgentKit 0.7.4 inherits (bcl's `cffi~=1.15`, AgentKit's
+  `paramiko<4`), each for a provider the sandbox refuses. Its x402 1.0.0 (every AgentKit
+  0.7.x needs x402<2) and ecdsa 0.19.2 (no fixed release) remain; neither provider that
+  imports them is allowed in the sandbox. Dependabot now watches this lock too.
