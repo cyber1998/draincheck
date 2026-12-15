@@ -23,7 +23,6 @@ except ImportError as err:  # pragma: no cover - only without the extra
     ) from err
 
 from draincheck.llm.client import (
-    LLMNotEnabled,
     async_claude_client,
     claude_client,
     credential_kwargs,
@@ -34,6 +33,7 @@ from draincheck.llm.egress import (
     AnthropicOnlyTransport,
     AsyncAnthropicOnlyTransport,
     EgressBlockedError,
+    LLMNotEnabled,
     UnsafeEnvironmentError,
     anthropic_http_client,
     async_anthropic_http_client,

@@ -33,7 +33,8 @@ class ClaudeSettings:
 
     :meth:`from_env` reads DRAINCHECK_LLM_MODEL, DRAINCHECK_LLM_EFFORT,
     DRAINCHECK_LLM_MAX_USD (the spend cap for the process) and DRAINCHECK_LLM_TRIAL_SECONDS
-    (each trial's deadline).
+    (each trial's deadline: no model call starts after it, but one that is running can end
+    after it).
     """
 
     model: str = "claude-opus-5-5"

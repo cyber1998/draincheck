@@ -1,9 +1,13 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""Retry a Claude call, but never past the trial's deadline.
+"""Retry a Claude call, but start nothing after the trial's deadline.
 
-The SDK client does not retry (``max_retries=0``); this does, so the whole trial, retries
-included, fits in DRAINCHECK_LLM_TRIAL_SECONDS. A trial that runs out of time raises
+The SDK client does not retry (``max_retries=0``); this does. No attempt starts after the
+deadline (DRAINCHECK_LLM_TRIAL_SECONDS), and a wait before a retry that would reach it ends
+the trial instead. An attempt that has started can still run past the deadline, as far as
+its own timeouts allow: it gets the time left as its request timeout, but httpx2 applies
+that to each phase (connect, write, each read), not to the whole request, and a profile
+token refresh has its own 30 s. A trial that runs out of time raises
 :class:`~draincheck.runner.AgentDidNotFinish`, so it is not judged.
 """
 
@@ -51,6 +55,9 @@ def with_retries[T](
     ``retry-after-ms`` or ``retry-after`` header asks, else ``2 ** (n - 1)`` seconds, at most
     `max_wait`. If that wait would reach the deadline, or no time is left, it raises
     AgentDidNotFinish instead. After `retries` retries it raises the last error.
+
+    The deadline is checked between attempts, not during one: an attempt that is running
+    when it passes ends when its own timeouts say, and its answer is returned.
     """
     last_error: Exception | None = None
     retried = 0
@@ -93,7 +100,7 @@ def _retry_after(headers: httpx2.Headers) -> float | None:
         return seconds
     try:  # an HTTP date
         when = parsedate_to_datetime(value)
-    except (TypeError, ValueError, IndexError):
+    except (TypeError, ValueError, IndexError, OverflowError):  # OverflowError: a huge year
         return None
     if when.tzinfo is None:
         when = when.replace(tzinfo=UTC)

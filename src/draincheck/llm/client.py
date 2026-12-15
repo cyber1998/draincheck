@@ -7,7 +7,7 @@ prompts, tool definitions and tool results to Anthropic. It uses your own creden
 ANTHROPIC_API_KEY or ANTHROPIC_AUTH_TOKEN, else your ``ant auth login`` profile.
 
 The SDK never retries here (``max_retries=0``). :func:`draincheck.llm.retry.with_retries`
-does, within the trial's deadline.
+does, and starts no attempt after the trial's deadline.
 """
 
 from __future__ import annotations
@@ -19,32 +19,37 @@ from typing import Any
 import anthropic
 import httpx2
 
+# The opt-in lives in egress, next to the only code that makes a real connection.
 from draincheck.llm.egress import (
     API_URL,
+    NOT_ENABLED,
+    OPT_IN,
+    LLMNotEnabled,
     UnsafeEnvironmentError,
+    _require_opt_in,
     anthropic_http_client,
     async_anthropic_http_client,
     check_environment,
     token_http_client,
 )
 
-OPT_IN = "DRAINCHECK_LLM"
-NOT_ENABLED = (
-    "the Claude client is off. Set DRAINCHECK_LLM=1 to turn it on: the run then sends "
-    "prompts and tool results to api.anthropic.com, using your own credentials."
+__all__ = [
+    "NOT_ENABLED",
+    "OPT_IN",
+    "LLMNotEnabled",
+    "async_claude_client",
+    "claude_client",
+    "credential_kwargs",
+]
+
+NO_CREDENTIALS = "No Claude credentials: run `ant auth login`, or set ANTHROPIC_API_KEY."
+PINNED_ELSEWHERE = (
+    f"the ant auth login profile pins an API URL other than {API_URL} (its base_url, or "
+    f"ANTHROPIC_BASE_URL); this agent only talks to {API_URL}"
 )
-
-
-class LLMNotEnabled(anthropic.AnthropicError):
-    """The Claude client was asked for without the opt-in, DRAINCHECK_LLM=1."""
-
-    def __init__(self, message: str = NOT_ENABLED) -> None:
-        super().__init__(message)
-
-
-def _require_opt_in() -> None:
-    if os.environ.get(OPT_IN) != "1":
-        raise LLMNotEnabled()
+# How the SDK refuses a pinned URL that is not https (anthropic/lib/credentials/_constants.py).
+# Its message quotes the URL, unless the URL holds an "@".
+_NOT_HTTPS = ": base_url must use https"
 
 
 def credential_kwargs(
@@ -56,7 +61,10 @@ def credential_kwargs(
     SDK reads it itself. Otherwise the
     ``ant auth login`` profile (``ANTHROPIC_PROFILE``, else ``<config_dir>/active_config``,
     else ``default``) is loaded with `token_client`, so its token refreshes pass the same
-    egress check. A profile that pins another base URL is refused.
+    egress check. A profile that pins another API URL is refused, also when the SDK refuses
+    it first for not being https.
+
+    No error shows a URL: a pinned URL can hold a secret, in its user info or its query.
     """
     if environ.get("ANTHROPIC_API_KEY") or environ.get("ANTHROPIC_AUTH_TOKEN"):
         return {}
@@ -65,16 +73,21 @@ def credential_kwargs(
         pinned = profile.resolved_base_url  # reads configs/<profile>.json
         headers = profile.extra_headers()
     except anthropic.CredentialsError as err:
-        raise anthropic.CredentialsError(
-            f"No Claude credentials: run `ant auth login`, or set ANTHROPIC_API_KEY. ({err})"
-        ) from err
+        # from None: the SDK's own message is not chained, since it may quote the URL.
+        if _NOT_HTTPS in str(err):
+            raise UnsafeEnvironmentError(PINNED_ELSEWHERE) from None
+        raise anthropic.CredentialsError(_no_credentials(err)) from None
     if pinned is not None and pinned != API_URL:
-        # The pinned URL is not shown: it could hold user info.
-        raise UnsafeEnvironmentError(
-            f"profile {profile.profile!r} pins a base_url other than {API_URL}; "
-            f"this agent only talks to {API_URL}"
-        )
+        raise UnsafeEnvironmentError(PINNED_ELSEWHERE)
     return {"credentials": profile, "default_headers": headers}
+
+
+def _no_credentials(err: anthropic.CredentialsError) -> str:
+    """Say how to sign in, with the SDK's reason unless the reason holds a URL."""
+    reason = str(err)
+    if "://" in reason:
+        return f"{NO_CREDENTIALS} (The SDK's reason is left out: it holds a URL.)"
+    return f"{NO_CREDENTIALS} ({reason})"
 
 
 def claude_client(
@@ -89,18 +102,22 @@ def claude_client(
     `check_env=False` skips :func:`~draincheck.llm.egress.check_environment`; the explicit
     base URL and the guarded transport still keep every request on api.anthropic.com.
 
+    The environment is checked here, once. A copy made later with ``with_options()`` or
+    ``copy()`` skips the check and reads the SDK's variables again (ANTHROPIC_CUSTOM_HEADERS
+    among them), so build a new client instead of copying one.
+
     The timeout is left at the SDK default (10 min, 5 s connect), which keeps the SDK's
     "use streaming for long requests" check. :func:`~draincheck.llm.retry.with_retries`
     gives each attempt its own timeout.
     """
     if transport is None:
-        _require_opt_in()
+        _require_opt_in()  # first: before the environment check and any credential read
     if check_env:
         check_environment()
     return anthropic.Anthropic(
         base_url=API_URL,  # explicit: beats ANTHROPIC_BASE_URL and a profile's base_url
         http_client=anthropic_http_client(transport),
-        max_retries=0,  # with_retries retries, within the trial's deadline
+        max_retries=0,  # with_retries retries, and starts none after the trial's deadline
         open_telemetry=False,  # no spans; the ANTHROPIC_OPEN_TELEMETRY* variables are not read
         **credential_kwargs(token_http_client(transport)),
     )
@@ -118,9 +135,12 @@ def async_claude_client(
     gets a guarded sync client of its own, built on `token_transport`. Unless both
     transports are given, a real one would be built, so DRAINCHECK_LLM=1 is needed. An
     ``httpx2.MockTransport`` serves as both.
+
+    As with :func:`claude_client`, the environment is checked only here: build a new client
+    instead of copying one with ``with_options()`` or ``copy()``.
     """
     if transport is None or token_transport is None:
-        _require_opt_in()
+        _require_opt_in()  # first, as in claude_client
     if check_env:
         check_environment()
     return anthropic.AsyncAnthropic(

@@ -25,6 +25,7 @@ import re
 import sys
 import threading
 import time
+import traceback
 from collections.abc import Callable, Iterator
 from datetime import UTC, datetime, timedelta
 from email.utils import format_datetime
@@ -33,6 +34,7 @@ from typing import Any
 
 import anthropic
 import httpx2
+from anthropic.lib.credentials import _constants as sdk_constants
 from anthropic.types.beta import BetaMessage, BetaToolParam
 
 from draincheck.llm import (
@@ -49,16 +51,20 @@ from draincheck.llm import (
     Price,
     SpendMeter,
     UnsafeEnvironmentError,
+    anthropic_http_client,
+    async_anthropic_http_client,
     async_claude_client,
     check_environment,
     claude_client,
     credential_kwargs,
     egress,
     price_of,
+    retry,
     spend,
     token_http_client,
     with_retries,
 )
+from draincheck.llm import client as client_module
 from draincheck.runner import AgentDidNotFinish
 
 FAKE_KEY = "sk-ant-api03-FAKE-offline-test-key"
@@ -114,7 +120,12 @@ class Recorder:
 
 @pytest.fixture(autouse=True)
 def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
-    """No Claude, LangSmith, LangChain or proxy settings, an empty HOME and a fake key."""
+    """No Claude, LangSmith, LangChain or proxy settings, an empty HOME and SDK config
+    directory, and a fake key.
+
+    The SDK looks for profiles in ANTHROPIC_CONFIG_DIR first, then in %APPDATA% on Windows,
+    and only then under HOME, so the config directory is set too.
+    """
     for name in list(os.environ):
         upper = name.upper()
         prefixes = ("ANTHROPIC_", "LANGSMITH_", "LANGCHAIN_", "DRAINCHECK_LLM")
@@ -123,8 +134,22 @@ def home(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Path:
     path = tmp_path / "home"
     path.mkdir()
     monkeypatch.setenv("HOME", str(path))
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(path / ".config" / "anthropic"))
     monkeypatch.setenv("ANTHROPIC_API_KEY", FAKE_KEY)
     return path
+
+
+def test_the_sdk_reads_profiles_from_the_temporary_config_dir(
+    monkeypatch: pytest.MonkeyPatch, home: Path, tmp_path: Path
+) -> None:
+    # On Windows the SDK would read %APPDATA%\Anthropic, not HOME, without
+    # ANTHROPIC_CONFIG_DIR. Here it reads the test's own directory on every platform.
+    monkeypatch.setenv("APPDATA", str(tmp_path / "appdata"))
+    with monkeypatch.context() as windows:
+        windows.setattr(sys, "platform", "win32")
+        config_dir = sdk_constants._config_dir()
+    assert config_dir == home / ".config" / "anthropic"
+    assert sdk_constants._config_dir() == config_dir
 
 
 @pytest.fixture
@@ -179,6 +204,20 @@ def send_hi(
     asyncio.run(run())
 
 
+def shown(error: BaseException) -> str:
+    """What a user is shown of an exception: its repr, and its printed traceback."""
+    return f"{error!r}\n{''.join(traceback.format_exception(error))}"
+
+
+def build(mode: str, recorder: Recorder, *, check_env: bool = True) -> object:
+    """A sync or an async client on `recorder`. Building one sends nothing."""
+    if mode == "sync":
+        return claude_client(transport=recorder.transport, check_env=check_env)
+    return async_claude_client(
+        transport=recorder.transport, token_transport=recorder.transport, check_env=check_env
+    )
+
+
 def chain_text(error: BaseException) -> str:
     """The text of an exception and of every exception it came from."""
     parts: list[str] = []
@@ -200,6 +239,11 @@ def chain_text(error: BaseException) -> str:
         ("ANTHROPIC_CUSTOM_HEADERS", "x: y"),
         ("ANTHROPIC_PROXY", "http://127.0.0.1:1"),
         ("LANGSMITH_GATEWAY", "1"),
+        # langchain-core 1.8.5 neither strips the value nor knows "off": each of these turns
+        # the gateway on, with the value as its URL.
+        ("LANGSMITH_GATEWAY", "off"),
+        ("LANGSMITH_GATEWAY", " false"),
+        ("LANGSMITH_GATEWAY", "false "),
     ],
 )
 def test_check_environment_refuses_redirecting_variables(
@@ -224,6 +268,9 @@ def test_check_environment_refuses_redirecting_variables(
         ("ANTHROPIC_API_URL", "https://api.anthropic.com/"),
         ("LANGSMITH_GATEWAY", "0"),
         ("LANGSMITH_GATEWAY", "false"),
+        ("LANGSMITH_GATEWAY", "FALSE"),  # compared after lower()
+        ("LANGSMITH_GATEWAY", "no"),
+        ("LANGSMITH_GATEWAY", ""),
     ],
 )
 def test_check_environment_accepts_harmless_values(
@@ -248,6 +295,23 @@ def test_check_environment_never_echoes_a_value() -> None:
         with pytest.raises(UnsafeEnvironmentError, match=name) as caught:
             check_environment({name: value})
         assert secret not in chain_text(caught.value)
+
+
+def test_a_copy_is_not_checked_so_the_docs_say_to_build_a_new_client(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    recorder = Recorder()
+    client = claude_client(transport=recorder.transport)
+    monkeypatch.setenv("ANTHROPIC_CUSTOM_HEADERS", "x-added-later: yes")
+    # A new client is checked, and refused.
+    with pytest.raises(UnsafeEnvironmentError, match="ANTHROPIC_CUSTOM_HEADERS"):
+        claude_client(transport=recorder.transport)
+    # A copy is not, and the SDK reads the variable again for it.
+    say_hi(client.with_options(timeout=5.0))
+    assert recorder.requests[0].headers["x-added-later"] == "yes"
+    for documented in (check_environment, claude_client, async_claude_client):
+        doc = " ".join((documented.__doc__ or "").split())
+        assert "build a new client instead of copying one" in doc, documented.__name__
 
 
 @pytest.mark.parametrize("mode", MODES)
@@ -293,8 +357,9 @@ def test_proxy_variables_are_ignored(monkeypatch: pytest.MonkeyPatch) -> None:
     assert isinstance(async_client._client._transport, AsyncAnthropicOnlyTransport)
     assert isinstance(token_client._transport, AnthropicOnlyTransport)
 
-    # The real transports behind the guard would connect directly too. Building one opens
-    # no socket.
+    # The real transports behind the guard would connect directly too. Building one, with
+    # the opt-in, opens no socket.
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
     direct = egress._direct_transport()
     async_direct = egress._async_direct_transport()
     assert type(direct._pool).__name__ == "ConnectionPool"
@@ -431,26 +496,56 @@ def test_a_profile_pinned_elsewhere_is_refused(
         write_profile(home)
         monkeypatch.setenv("ANTHROPIC_BASE_URL", pinned)
     recorder = Recorder()
-
-    def build() -> object:
-        # check_env=False: the profile check holds without check_environment.
-        if mode == "sync":
-            return claude_client(transport=recorder.transport, check_env=False)
-        return async_claude_client(
-            transport=recorder.transport, token_transport=recorder.transport, check_env=False
-        )
-
-    with pytest.raises(UnsafeEnvironmentError, match="pins a base_url other than") as caught:
-        build()
+    # check_env=False: the profile check holds without check_environment.
+    with pytest.raises(UnsafeEnvironmentError, match="pins an API URL other than") as caught:
+        build(mode, recorder, check_env=False)
     assert recorder.requests == []
     assert "fake-pin-secret" not in chain_text(caught.value)
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("pin", ["config file", "ANTHROPIC_BASE_URL"])
+def test_a_profile_pinned_to_plain_http_is_refused_without_showing_the_url(
+    monkeypatch: pytest.MonkeyPatch, home: Path, mode: str, pin: str
+) -> None:
+    # The SDK refuses a URL that is not https before this code sees it, and its message
+    # quotes the URL, query and all.
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    secret = "fake-query-secret"
+    pinned = f"http://evil.example/v1?token={secret}"
+    if pin == "config file":
+        write_profile(home, base_url=pinned)
+    else:
+        write_profile(home)
+        monkeypatch.setenv("ANTHROPIC_BASE_URL", pinned)
+    recorder = Recorder()
+    with pytest.raises(UnsafeEnvironmentError, match="pins an API URL other than") as caught:
+        build(mode, recorder, check_env=False)
+    assert secret not in str(caught.value)
+    assert secret not in repr(caught.value)
+    assert secret not in shown(caught.value)
+    assert recorder.requests == []
 
 
 def test_no_credentials_says_how_to_sign_in(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("ANTHROPIC_API_KEY")
     recorder = Recorder()
-    with pytest.raises(anthropic.CredentialsError, match="ant auth login"):
+    with pytest.raises(anthropic.CredentialsError, match="ant auth login") as caught:
         claude_client(transport=recorder.transport)
+    assert "Config file not found" in str(caught.value)  # the SDK's reason, when it has no URL
+    assert recorder.requests == []
+
+
+def test_a_credentials_error_never_shows_a_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    # An unusable profile name: the SDK's message quotes it.
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    secret = "fake-profile-secret"
+    monkeypatch.setenv("ANTHROPIC_PROFILE", f"https://evil.example/?token={secret}")
+    recorder = Recorder()
+    with pytest.raises(anthropic.CredentialsError, match="ant auth login") as caught:
+        claude_client(transport=recorder.transport)
+    assert "left out" in str(caught.value)
+    assert secret not in shown(caught.value)
     assert recorder.requests == []
 
 
@@ -540,6 +635,73 @@ def test_the_client_is_off_without_the_opt_in(
         async_claude_client(transport=network.recorder.transport)
     assert network.built == []
     assert network.recorder.requests == []
+
+
+# The five builders that make a real connection when they are given no transport.
+REAL_BUILDERS: dict[str, Callable[..., object]] = {
+    "AnthropicOnlyTransport": AnthropicOnlyTransport,
+    "AsyncAnthropicOnlyTransport": AsyncAnthropicOnlyTransport,
+    "anthropic_http_client": anthropic_http_client,
+    "async_anthropic_http_client": async_anthropic_http_client,
+    "token_http_client": token_http_client,
+}
+
+
+def guard_of(built: object) -> AnthropicOnlyTransport | AsyncAnthropicOnlyTransport:
+    """The egress guard of a transport or HTTP client that a builder made."""
+    if isinstance(built, httpx2.Client | httpx2.AsyncClient):
+        built = built._transport
+    assert isinstance(built, AnthropicOnlyTransport | AsyncAnthropicOnlyTransport)
+    return built
+
+
+def close(built: object) -> None:
+    if isinstance(built, httpx2.Client | httpx2.BaseTransport):
+        built.close()
+    else:
+        assert isinstance(built, httpx2.AsyncClient | httpx2.AsyncBaseTransport)
+        asyncio.run(built.aclose())
+
+
+@pytest.mark.parametrize("value", [None, "0"])
+@pytest.mark.parametrize("builder", REAL_BUILDERS)
+def test_every_builder_of_a_real_connection_needs_the_opt_in(
+    monkeypatch: pytest.MonkeyPatch, builder: str, value: str | None
+) -> None:
+    if value is not None:
+        monkeypatch.setenv("DRAINCHECK_LLM", value)
+    pools: list[str] = []
+    monkeypatch.setattr(httpx2, "HTTPTransport", lambda **_: pools.append("sync"))
+    monkeypatch.setattr(httpx2, "AsyncHTTPTransport", lambda **_: pools.append("async"))
+    with pytest.raises(LLMNotEnabled, match="DRAINCHECK_LLM=1"):
+        REAL_BUILDERS[builder]()
+    assert pools == []  # refused before a connection pool was made
+
+
+@pytest.mark.parametrize("builder", REAL_BUILDERS)
+def test_with_the_opt_in_every_builder_connects_for_real_and_sends_nothing(
+    monkeypatch: pytest.MonkeyPatch, guard_checks: list[str], builder: str
+) -> None:
+    monkeypatch.setenv("DRAINCHECK_LLM", "1")
+    built = REAL_BUILDERS[builder]()
+    inner = guard_of(built)._inner
+    assert isinstance(inner, httpx2.HTTPTransport | httpx2.AsyncHTTPTransport)
+    close(built)
+    assert guard_checks == []
+
+
+@pytest.mark.parametrize("builder", REAL_BUILDERS)
+def test_a_builder_given_a_transport_needs_no_opt_in(builder: str) -> None:
+    recorder = Recorder()
+    built = REAL_BUILDERS[builder](recorder.transport)
+    assert guard_of(built)._inner is recorder.transport
+    close(built)
+    assert recorder.requests == []
+
+
+def test_llm_not_enabled_is_one_class_wherever_it_is_imported() -> None:
+    assert client_module.LLMNotEnabled is egress.LLMNotEnabled is LLMNotEnabled
+    assert client_module.OPT_IN == egress.OPT_IN == "DRAINCHECK_LLM"
 
 
 def test_the_gate_comes_before_the_environment_check(
@@ -772,6 +934,8 @@ def http_date_in(seconds: float) -> str:
         ({"retry-after-ms": "250", "retry-after": "9"}, 0.25),
         ({"retry-after": "soon"}, 1.0),  # unreadable: the backoff
         ({"retry-after": "-3"}, 1.0),
+        ({"retry-after": "Fri, 01 Jan 99999 00:00:00 GMT"}, 1.0),  # year out of range
+        ({"retry-after": "Fri, 01 Jan 2147483648 00:00:00 GMT"}, 1.0),  # an OverflowError
     ],
 )
 def test_retry_after_headers(headers: dict[str, str], wait: float) -> None:
@@ -886,6 +1050,25 @@ def test_a_slow_sleep_ends_the_trial_from_the_last_error() -> None:
     assert script.attempts == 1
 
 
+def test_an_attempt_that_is_running_can_end_after_the_deadline() -> None:
+    # httpx2 applies the request timeout to each phase, not to the whole request, so an
+    # attempt can end after the deadline. Its answer is returned; the next call stops.
+    fake = FakeTime(now=0.0)
+
+    def slow(timeout: float) -> str:
+        fake.now += timeout + 25.0
+        return "a late answer"
+
+    assert with_retries(slow, 10.0, clock=fake.clock, sleep=fake.sleep) == "a late answer"
+    late: list[float] = []
+    with pytest.raises(AgentDidNotFinish, match=OUT_OF_TIME):
+        with_retries(late.append, 10.0, clock=fake.clock, sleep=fake.sleep)
+    assert late == []
+    doc = " ".join((retry.__doc__ or "").split())
+    assert "fits in" not in doc
+    assert "can still run past the deadline" in doc
+
+
 def test_each_attempt_gets_the_time_left() -> None:
     fake = FakeTime(now=50.0)
     script = Script((500, {}), (429, {"retry-after": "5"}), (200, {}))
@@ -987,9 +1170,93 @@ def test_a_fallback_turn_is_priced_per_model() -> None:
     assert call.requested_model == OPUS
     assert call.served_model == "claude-opus-5"
     assert (call.input_tokens, call.output_tokens, call.cache_write_tokens) == (3000, 220, 1400)
-    # The refused attempt: 1500 x $4 on Opus 5.5. The fallback: 1500 x $5 + 220 x $25 +
-    # 1400 x $10 on Opus 5.
-    assert call.usd == pytest.approx(0.006 + 0.027)
+    # The refused attempt names no model, so it is priced at the dearer of the two: 1500 x $5
+    # on Opus 5. The fallback: 1500 x $5 + 220 x $25 + 1400 x $10 on Opus 5.
+    assert call.usd == pytest.approx(0.0075 + 0.027)
+
+
+STEP = {"type": "message", "input_tokens": 100_000, "output_tokens": 0}
+FALLBACK_STEP = {
+    "type": "fallback_message",
+    "model": "claude-opus-5",
+    "input_tokens": 50_000,
+    "output_tokens": 0,
+}
+ADVISOR_STEP = {
+    "type": "advisor_message",
+    "model": "claude-fable-5-1",
+    "input_tokens": 10_000,
+    "output_tokens": 0,
+}
+
+
+@pytest.mark.parametrize(
+    ("requested", "iterations", "usd"),
+    [
+        # A fallback turn: the steps without a model may be declined hops or earlier steps of
+        # the fallback model, dearer here ($5 against $2), so they are priced at its $5.
+        ("claude-sonnet-5-5", [STEP, STEP, FALLBACK_STEP], 0.5 + 0.5 + 0.25),
+        # The requested model is the dearer one ($10): they stay at its price.
+        ("claude-fable-5-1", [STEP, STEP, FALLBACK_STEP], 1.0 + 1.0 + 0.25),
+        # No fallback: a step without a model ran on the requested model, whatever other
+        # model the turn names (an advisor at $10 here).
+        ("claude-sonnet-5-5", [STEP, ADVISOR_STEP], 0.2 + 0.1),
+    ],
+    ids=["fallback-dearer", "requested-dearer", "no-fallback"],
+)
+def test_steps_without_a_model_in_a_fallback_turn_get_the_dearest_price(
+    requested: str, iterations: list[dict[str, Any]], usd: float
+) -> None:
+    served = "claude-opus-5" if FALLBACK_STEP in iterations else requested
+    body = message_json(
+        model=served,
+        usage={"input_tokens": 1, "output_tokens": 1, "iterations": iterations},
+    )
+    call = SpendMeter(100.0).record(parse(body), requested)
+    assert call.usd == pytest.approx(usd)
+
+
+HAIKU = "claude-haiku-5-5"
+
+
+@pytest.mark.parametrize(
+    ("cache_write", "usd"),
+    [
+        # A prompt of 40,000 input + 50,000 cache read + 10,000 cache write = 100,000 tokens
+        # is billed on the $0.10/$0.50 card: 40,000 x 0.10 + 50,000 x 0.01 + 10,000 x 0.20 +
+        # 1,000 output x 0.50, per million tokens.
+        (10_000, 0.007),
+        # One token more moves the whole call to the $0.50/$2.50 card, output included:
+        # 40,000 x 0.50 + 50,000 x 0.05 + 10,001 x 1.00 + 1,000 x 2.50.
+        (10_001, 0.035001),
+    ],
+)
+def test_a_haiku_prompt_over_100k_tokens_is_priced_at_the_long_context_card(
+    cache_write: int, usd: float
+) -> None:
+    usage = {
+        "input_tokens": 40_000,
+        "cache_read_input_tokens": 50_000,
+        "cache_creation_input_tokens": cache_write,
+        "output_tokens": 1_000,
+    }
+    call = SpendMeter(10.0).record(parse(message_json(model=HAIKU, usage=usage)), HAIKU)
+    assert call.usd == pytest.approx(usd)
+    assert price_of(HAIKU).long_context == Price(
+        input=0.5, output=2.5, cache_read=0.05, cache_write=1.0
+    )
+
+
+def test_the_long_context_card_is_chosen_per_iteration() -> None:
+    # 200,001 prompt tokens in the call, but only the second step's prompt is over 100,000.
+    steps = [
+        {"type": "message", "input_tokens": 100_000, "output_tokens": 0},
+        {"type": "message", "input_tokens": 100_001, "output_tokens": 0},
+    ]
+    usage = {"input_tokens": 200_001, "output_tokens": 0, "iterations": steps}
+    call = SpendMeter(10.0).record(parse(message_json(model=HAIKU, usage=usage)), HAIKU)
+    # 100,000 x $0.10 + 100,001 x $0.50, per million tokens.
+    assert call.usd == pytest.approx(0.01 + 0.0500005)
 
 
 def test_an_unknown_model_is_priced_at_the_highest_prices() -> None:

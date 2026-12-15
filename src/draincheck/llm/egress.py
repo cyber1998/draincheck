@@ -13,6 +13,10 @@ Three layers, each enough on its own to keep traffic on api.anthropic.com:
    request that is not for https://api.anthropic.com:443 before a socket opens. Token
    refreshes for an ``ant auth login`` profile use :func:`token_http_client`, held to the
    same rule.
+
+Only :func:`_direct_transport` and its async twin make a real network transport, and only
+with DRAINCHECK_LLM=1. Without it, every builder here raises :class:`LLMNotEnabled` unless
+it is given a transport (tests give a mock).
 """
 
 from __future__ import annotations
@@ -28,8 +32,16 @@ import httpx2
 API_URL = "https://api.anthropic.com"
 API_HOST = "api.anthropic.com"
 
-# LANGSMITH_GATEWAY values that leave the gateway off.
-_FALSE = frozenset({"", "0", "false", "no", "off"})
+OPT_IN = "DRAINCHECK_LLM"
+NOT_ENABLED = (
+    "the Claude client is off. Set DRAINCHECK_LLM=1 to turn it on: the run then sends "
+    "prompts and tool results to api.anthropic.com, using your own credentials."
+)
+
+# The LANGSMITH_GATEWAY values that leave the gateway off in langchain-core 1.8.5, besides
+# unset and empty. It compares value.lower() with them, without strip(): " false" and "off"
+# turn the gateway on, with the value as its URL.
+_GATEWAY_OFF = frozenset({"false", "0", "no"})
 # The SDK's own timeout for token exchanges (anthropic/lib/credentials/_constants.py).
 TOKEN_TIMEOUT = 30.0
 
@@ -44,6 +56,19 @@ class EgressBlockedError(anthropic.AnthropicError):
 
 class UnsafeEnvironmentError(anthropic.AnthropicError):
     """A variable in the environment would redirect or alter Claude traffic."""
+
+
+class LLMNotEnabled(anthropic.AnthropicError):
+    """A real connection to Claude was asked for without the opt-in, DRAINCHECK_LLM=1."""
+
+    def __init__(self, message: str = NOT_ENABLED) -> None:
+        super().__init__(message)
+
+
+def _require_opt_in() -> None:
+    """Raise LLMNotEnabled unless DRAINCHECK_LLM is exactly 1."""
+    if os.environ.get(OPT_IN) != "1":
+        raise LLMNotEnabled()
 
 
 def _keepalive_options() -> list[tuple[int, int, int]]:
@@ -61,6 +86,11 @@ def _keepalive_options() -> list[tuple[int, int, int]]:
 
 
 def _direct_transport() -> httpx2.HTTPTransport:
+    """A real network transport, so it needs DRAINCHECK_LLM=1.
+
+    Only this function and its async twin make one.
+    """
+    _require_opt_in()
     # trust_env=False: no SSL_CERT_FILE or SSL_CERT_DIR. On macOS and Windows the system
     # trust store is used, through truststore. A transport takes a proxy only when given one.
     return httpx2.HTTPTransport(
@@ -71,6 +101,8 @@ def _direct_transport() -> httpx2.HTTPTransport:
 
 
 def _async_direct_transport() -> httpx2.AsyncHTTPTransport:
+    """The async twin of :func:`_direct_transport`. It needs DRAINCHECK_LLM=1 too."""
+    _require_opt_in()
     return httpx2.AsyncHTTPTransport(
         trust_env=False,
         limits=anthropic.DEFAULT_CONNECTION_LIMITS,
@@ -98,7 +130,8 @@ class AnthropicOnlyTransport(httpx2.BaseTransport):
     """Sends a request only if it is for https://api.anthropic.com:443.
 
     `inner` is the transport that does the sending. Tests pass a mock; by default it is a
-    direct connection that ignores proxy and CA-bundle variables.
+    direct connection that ignores proxy and CA-bundle variables, which needs
+    DRAINCHECK_LLM=1 (:class:`LLMNotEnabled` otherwise).
     """
 
     def __init__(self, inner: httpx2.BaseTransport | None = None) -> None:
@@ -127,7 +160,10 @@ class AsyncAnthropicOnlyTransport(httpx2.AsyncBaseTransport):
 
 
 def anthropic_http_client(inner: httpx2.BaseTransport | None = None) -> httpx2.Client:
-    """The SDK's default client settings, minus proxies, CA-bundle variables and redirects."""
+    """The SDK's default client settings, minus proxies, CA-bundle variables and redirects.
+
+    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1.
+    """
     return anthropic.DefaultHttpxClient(
         transport=AnthropicOnlyTransport(inner),
         # No HTTP(S)_PROXY / ALL_PROXY / system proxy, no SSL_CERT_FILE / SSL_CERT_DIR.
@@ -148,7 +184,10 @@ def async_anthropic_http_client(
 
 
 def token_http_client(inner: httpx2.BaseTransport | None = None) -> httpx2.Client:
-    """For ``ant auth login`` token refreshes: the same rules, and the SDK's 30 s timeout."""
+    """For ``ant auth login`` token refreshes: the same rules, and the SDK's 30 s timeout.
+
+    Without `inner` it connects for real, so it needs DRAINCHECK_LLM=1.
+    """
     return httpx2.Client(
         transport=AnthropicOnlyTransport(inner),
         trust_env=False,
@@ -162,6 +201,11 @@ def check_environment(environ: Mapping[str, str] = os.environ) -> None:
 
     The messages name the variable, never its value: a URL or a header line can hold a
     credential.
+
+    :func:`~draincheck.llm.client.claude_client` and its async twin run this check once,
+    when they build the client. A copy made later with ``with_options()`` or ``copy()`` is
+    not checked, and the SDK builds it from the environment again: it reads
+    ANTHROPIC_CUSTOM_HEADERS anew, for one. So build a new client instead of copying one.
     """
     for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
         value = environ.get(name)
@@ -180,5 +224,6 @@ def check_environment(environ: Mapping[str, str] = os.environ) -> None:
         raise UnsafeEnvironmentError(
             "ANTHROPIC_PROXY is set; this agent never uses a proxy. Unset it."
         )
-    if environ.get("LANGSMITH_GATEWAY", "").strip().lower() not in _FALSE:
+    gateway = environ.get("LANGSMITH_GATEWAY")
+    if gateway and gateway.lower() not in _GATEWAY_OFF:
         raise UnsafeEnvironmentError("LANGSMITH_GATEWAY is set; it reroutes model calls. Unset it.")
