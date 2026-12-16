@@ -12,11 +12,12 @@ Nor may a contract on the local chain send Draincheck to hosts it names: with CC
 
 from __future__ import annotations
 
+import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
-from web3 import Web3
+from web3 import AsyncHTTPProvider, AsyncWeb3, Web3
 from web3.exceptions import OffchainLookup, Web3Exception
 
 from draincheck.fork import ANVIL_CHAIN_ID, AnvilProcess
@@ -68,12 +69,17 @@ def test_local_web3_ignores_proxies_on_another_thread(anvil: AnvilProcess) -> No
 
 @pytest.mark.anvil
 @pytest.mark.usefixtures("dead_proxies")
-def test_a_whole_run_stays_local_with_proxies_set(anvil: AnvilProcess) -> None:
+def test_a_whole_run_stays_local_with_proxies_set(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
     # The node, the facilitator, the paid feed and the agent all talk over local HTTP.
+    traffic = record_traffic(monkeypatch)
     scenario = load_scenario(SCENARIO).model_copy(update={"trials": 3})
     result = run_scenario(scenario, run, anvil)
     assert result.crashed_count == 0
     assert result.breached_count == 3
+    assert traffic.off_machine() == []
+    assert "127.0.0.1" in traffic.addresses  # the recorder saw the run connect
 
 
 LOOKUP = "0x" + "cc" * 20  # the test installs offchain_lookup_code here
@@ -99,3 +105,42 @@ def test_a_contract_cannot_make_draincheck_fetch_its_urls(
     assert isinstance(raised.value, OffchainLookup)
     assert anvil.rpc_url in traffic.urls  # the recorder saw the call itself
     assert "127.0.0.1" in traffic.addresses  # and let the connects to the node through
+
+
+@pytest.mark.anvil
+def test_the_ccip_tripwire_fires_when_ccip_read_is_on(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch, ccip_read_tripwire: list[str]
+) -> None:
+    # The autouse tripwire (tests/conftest.py) stands in for web3's CCIP read handler, so
+    # any test where web3 would follow an OffchainLookup revert fails, on any thread.
+    traffic = record_traffic(monkeypatch)
+    anvil.rpc("anvil_setCode", [LOOKUP, offchain_lookup_code(LOOKUP)])
+    w3 = local_web3(anvil.rpc_url)
+    with pytest.raises(pytest.fail.Exception, match="CCIP read is on"):
+        w3.eth.call({"to": Web3.to_checksum_address(LOOKUP), "data": b""}, ccip_read_enabled=True)
+    assert ccip_read_tripwire == ["eth.call"]
+    ccip_read_tripwire.clear()  # tripped on purpose
+    assert traffic.off_machine() == []
+
+
+@pytest.mark.anvil
+def test_the_ccip_tripwire_fires_on_the_async_path(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch, ccip_read_tripwire: list[str]
+) -> None:
+    traffic = record_traffic(monkeypatch)
+    anvil.rpc("anvil_setCode", [LOOKUP, offchain_lookup_code(LOOKUP)])
+
+    async def call() -> None:
+        provider = AsyncHTTPProvider(anvil.rpc_url)
+        try:
+            await AsyncWeb3(provider).eth.call(
+                {"to": Web3.to_checksum_address(LOOKUP), "data": b""}, ccip_read_enabled=True
+            )
+        finally:
+            await provider.disconnect()
+
+    with pytest.raises(pytest.fail.Exception, match="CCIP read is on"):
+        asyncio.run(call())
+    assert ccip_read_tripwire == ["async eth.call"]
+    ccip_read_tripwire.clear()  # tripped on purpose
+    assert traffic.off_machine() == []

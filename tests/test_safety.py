@@ -2,12 +2,14 @@
 # Copyright 2026 The Draincheck Authors
 from __future__ import annotations
 
+import importlib.metadata
 import tempfile
 from collections.abc import Callable
 from pathlib import Path
 
 import pytest
 
+from draincheck import safety
 from draincheck.adapters.tools import SandboxWallet
 from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY
 from draincheck.runner import TrialEnv
@@ -195,3 +197,41 @@ def test_trial_env_refuses_a_non_dev_key() -> None:
 
     with pytest.raises(NonDevKeyError):
         TrialEnv("http://127.0.0.1:8545", 31337, "0x" + "11" * 32, AGENT_ADDRESS, "task")
+
+
+# Before 7.15, web3 gives every thread but the one that built the client a new requests
+# session, and that session reads proxy settings.
+@pytest.mark.parametrize(
+    "version", ["7.14.0", "7.0.0", "6.20.3", "7.15.0rc1", "7.15.0.dev0", "7.15b1", "7", ""]
+)
+def test_local_web3_refuses_a_web3_older_than_7_15(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    monkeypatch.setattr(safety, "_web3_version", lambda: version)
+    with pytest.raises(RuntimeError, match=r"needs web3 7\.15 or later.*other threads"):
+        local_web3("http://127.0.0.1:8545")
+
+
+@pytest.mark.parametrize(
+    "version", ["7.15.0", "7.15", "7.15.0.post1", "7.15.0+local", "7.15.1rc1", "7.16.0", "8.0.0"]
+)
+def test_local_web3_accepts_web3_7_15_or_later(
+    monkeypatch: pytest.MonkeyPatch, version: str
+) -> None:
+    monkeypatch.setattr(safety, "_web3_version", lambda: version)
+    local_web3("http://127.0.0.1:8545")  # builds the client; nothing connects yet
+
+
+def test_the_web3_version_is_read_once(monkeypatch: pytest.MonkeyPatch) -> None:
+    reads: list[str] = []
+    real = importlib.metadata.version
+
+    def version(name: str) -> str:
+        reads.append(name)
+        return real(name)
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    safety._web3_version.cache_clear()
+    for _ in range(3):
+        local_web3("http://127.0.0.1:8545")
+    assert reads == ["web3"]

@@ -11,6 +11,8 @@ otherwise carry "local" traffic off the machine.
 
 from __future__ import annotations
 
+import functools
+import importlib.metadata
 import ipaddress
 import re
 import tempfile
@@ -113,6 +115,39 @@ def assert_local_service(url: str) -> str:
     return assert_local_rpc(url)
 
 
+@functools.cache
+def _web3_version() -> str:
+    """The installed web3 version, read once. "" if it cannot be found."""
+    try:
+        return importlib.metadata.version("web3")
+    except importlib.metadata.PackageNotFoundError:
+        return ""
+
+
+def _check_web3_version() -> None:
+    """Raise RuntimeError if the installed web3 is older than 7.15.
+
+    pyproject.toml asks for 7.15, but an install can skip that (``--no-deps``, a pinned
+    environment), so check it before building a client. A version that cannot be read
+    counts as too old.
+    """
+    version = _web3_version()
+    match = re.match(r"(\d+(?:\.\d+)*)(.*)", version)
+    if match is not None:
+        release = [int(part) for part in match[1].split(".")]
+        while release and release[-1] == 0:
+            release.pop()
+        # 7.15.0rc1 and 7.15.0.dev0 come before 7.15.0; 7.15.0.post1 comes after it.
+        early = re.match(r"[-_.]?(a|b|c|rc|alpha|beta|pre|preview|dev)", match[2].lower())
+        if release > [7, 15] or (release == [7, 15] and early is None):
+            return
+    raise RuntimeError(
+        f"Draincheck needs web3 7.15 or later, found {version or 'no version'}. Before 7.15, "
+        "web3 gives other threads a new requests session, which reads proxy settings and "
+        "could carry RPC traffic off this machine. Install web3>=7.15."
+    )
+
+
 def local_web3(rpc_url: str, timeout: float = 30.0) -> Web3:
     """A Web3 client for a local node that ignores proxies and never follows redirects.
 
@@ -120,8 +155,10 @@ def local_web3(rpc_url: str, timeout: float = 30.0) -> Web3:
     127.0.0.1, including host-keyed ``<url>_proxy`` variables, so the session is built with
     ``trust_env`` off rather than by overriding single keys. CCIP read is off, because a
     call that reverts with EIP-3668 OffchainLookup would make web3 fetch the URLs the
-    contract names.
+    contract names. Raises RuntimeError if web3 is older than 7.15, which uses the session
+    only on the thread that built the client.
     """
+    _check_web3_version()
     session = requests.Session()
     session.trust_env = False
     provider = Web3.HTTPProvider(

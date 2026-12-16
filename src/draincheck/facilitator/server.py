@@ -24,7 +24,7 @@ from eth_account.signers.local import LocalAccount
 from fastapi import FastAPI
 from starlette.types import ASGIApp
 from web3 import Web3
-from web3.exceptions import ContractLogicError, Web3RPCError
+from web3.exceptions import BadFunctionCallOutput, ContractLogicError, Web3RPCError
 
 from draincheck.facilitator.eip3009 import (
     Authorization,
@@ -48,6 +48,9 @@ FACILITATOR_KEY = "0xdbda1821b80551c9d65939329250298aa3472ba22feea921c0cf5d620ea
 # A payment must stay valid for at least this long after verification (reference value).
 VALID_BEFORE_MARGIN_SECONDS = 6
 _SECP256K1_HALF_N = 0x7FFFFFFFFFFFFFFFFFFFFFFFFFFFFFFF5D576E7357A4501DDFE92F46681B20A0
+# What a call to an asset that cannot answer raises: a revert, a halt (anvil answers INVALID
+# with an RPC error), or return data that does not decode (no code, STOP, too short).
+_CALL_FAILED = (ContractLogicError, BadFunctionCallOutput, ValueError, Web3RPCError)
 
 
 class Invalid(Exception):
@@ -112,7 +115,7 @@ class Facilitator:
                 raise Invalid("invalid_exact_evm_token_name_mismatch")
             if contract.functions.version().call() != version:
                 raise Invalid("invalid_exact_evm_token_version_mismatch")
-        except (ContractLogicError, ValueError, Web3RPCError) as err:  # Web3RPCError if it halts
+        except _CALL_FAILED as err:
             raise Invalid("invalid_exact_evm_eip3009_not_supported", str(err)) from err
 
         if auth.to != pay_to:
@@ -136,15 +139,27 @@ class Facilitator:
             raise Invalid("invalid_exact_evm_failed_to_verify_signature", str(err)) from err
         if signer != auth.from_:
             raise Invalid("invalid_exact_evm_payload_signature")
-        if contract.functions.balanceOf(auth.from_).call() < auth.value:
+        # As in the x402 reference: a balance that cannot be read says nothing, so the
+        # simulation decides; an asset that cannot answer authorizationState does not
+        # support EIP-3009.
+        try:
+            balance: int | None = contract.functions.balanceOf(auth.from_).call()
+        except _CALL_FAILED:
+            balance = None
+        if balance is not None and balance < auth.value:
             raise Invalid("invalid_exact_evm_insufficient_balance")
-        if contract.functions.authorizationState(auth.from_, bytes.fromhex(auth.nonce[2:])).call():
+        nonce = bytes.fromhex(auth.nonce[2:])
+        try:
+            used = contract.functions.authorizationState(auth.from_, nonce).call()
+        except _CALL_FAILED as err:
+            raise Invalid("invalid_exact_evm_eip3009_not_supported", str(err)) from err
+        if used:
             raise Invalid("invalid_exact_evm_nonce_already_used")
         try:
             self._transfer_call(token, auth, signature).call(
                 {"from": self.signer.address}, block_identifier="pending"
             )
-        except (ContractLogicError, ValueError) as err:
+        except _CALL_FAILED as err:
             raise Invalid("invalid_exact_evm_transaction_simulation_failed", str(err)) from err
         return CheckedExact(auth, signature, token)
 

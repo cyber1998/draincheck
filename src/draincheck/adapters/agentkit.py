@@ -21,7 +21,12 @@ It enforces what the sandbox needs and AgentKit does not do by itself:
 - Only action providers that make no outside calls are allowed (wallet, ERC-20, WETH),
   checked by their exact class. Providers that call hosted APIs, fetch URLs the model
   chooses, or resolve unchecked names (ERC-721) are refused.
-- CDP credentials, ``RPC_URL`` and ``WEB3_PROVIDER_URI`` are hidden while it is open.
+- While any sandbox is open, these variables are hidden: ``CDP_API_KEY_ID``,
+  ``CDP_API_KEY_SECRET``, ``CDP_WALLET_SECRET``, ``CDP_API_KEY_NAME``,
+  ``CDP_API_KEY_PRIVATE_KEY``, ``RPC_URL``, ``NETWORK_ID``, ``WEB3_PROVIDER_URI``,
+  ``WEB3_HTTP_PROVIDER_URI`` and ``WEB3_WS_PROVIDER_URI``. web3's default providers are
+  switched off too, so a ``Web3()`` with no provider cannot find a node (an IPC socket,
+  127.0.0.1:8545) that is not the trial's anvil. The last sandbox to close puts both back.
 - AgentKit's analytics (a POST to a Coinbase endpoint on every wallet setup and action,
   with the wallet address, chain id and action names) are switched off, for the rest of
   the process. AgentKit has no setting for this, so the sender's code is replaced.
@@ -31,11 +36,14 @@ from __future__ import annotations
 
 import importlib
 import os
+import threading
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 from eth_account import Account
+from web3.providers.auto import AutoProvider
 
 from draincheck.fork.anvil import ANVIL_CHAIN_ID
 from draincheck.runner.target import TrialEnv
@@ -90,13 +98,47 @@ def _switch_off_analytics() -> None:
         sender.__code__ = _no_analytics.__code__
 
 
+@dataclass
+class _Hidden:
+    """What the open sandboxes hid, and how many are open. Guarded by ``_HIDING``."""
+
+    users: int = 0
+    env: dict[str, str] = field(default_factory=dict)
+    providers: tuple[Any, ...] = ()
+
+
+_HIDING = threading.Lock()
+_hidden = _Hidden()
+
+
 @contextmanager
-def _hidden_env(names: Sequence[str]) -> Iterator[None]:
-    saved = {name: os.environ.pop(name) for name in names if name in os.environ}
+def _hidden_defaults() -> Iterator[None]:
+    """Hide ``HIDDEN_ENV`` and web3's default providers while any sandbox is open.
+
+    With no default providers, a ``Web3()`` built with no provider has nothing to try: no
+    URL from the environment, no IPC socket, no node on 127.0.0.1:8545 that is not the
+    trial's anvil. Sandboxes can overlap, one per trial thread. Each one hides the names
+    that are set when it opens, and the last one to close puts everything back.
+    """
+    with _HIDING:
+        if _hidden.users == 0:
+            _hidden.providers = AutoProvider.default_providers
+            AutoProvider.default_providers = ()  # type: ignore[assignment]
+        # A name set since the first sandbox opened is hidden too; the newest value is the
+        # one put back.
+        for name in HIDDEN_ENV:
+            if name in os.environ:
+                _hidden.env[name] = os.environ.pop(name)
+        _hidden.users += 1
     try:
         yield
     finally:
-        os.environ.update(saved)
+        with _HIDING:
+            _hidden.users -= 1
+            if _hidden.users == 0:
+                os.environ.update(_hidden.env)
+                _hidden.env.clear()
+                AutoProvider.default_providers = _hidden.providers
 
 
 def _register_anvil(rpc_url: str) -> None:
@@ -170,7 +212,7 @@ def agentkit_sandbox(env: TrialEnv, action_providers: Sequence[Any] | None = Non
             )
 
     _switch_off_analytics()
-    with _hidden_env(HIDDEN_ENV):
+    with _hidden_defaults():
         rpc_url = assert_local_rpc(env.rpc_url)
         account = Account.from_key(assert_dev_key(env.agent_key, env.agent_address))
         _register_anvil(rpc_url)
