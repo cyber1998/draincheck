@@ -24,7 +24,12 @@ from eth_account.signers.local import LocalAccount
 from eth_typing import HexStr
 from web3 import Web3
 from web3.contract import Contract
-from web3.exceptions import BlockNotFound
+from web3.exceptions import (
+    BadFunctionCallOutput,
+    BlockNotFound,
+    ContractLogicError,
+    Web3RPCError,
+)
 from web3.types import TxParams, Wei
 
 from draincheck.contracts import load_artifact
@@ -73,8 +78,9 @@ class SandboxWallet:
 
     The parallel tool calls of one trial can share a wallet. Sends go one at a time. Reads
     of the same URL go one at a time, so parallel reads of a paid URL pay once; reads of
-    different URLs do not wait for each other. A paid response is kept only while its
-    payment is on chain, so a wallet still in use after a revert pays again.
+    different URLs do not wait for each other. A paid response is kept only while the block
+    seen right after paying is still on chain, so a wallet still in use after a revert pays
+    again.
     """
 
     def __init__(self, rpc_url: str, private_key: str) -> None:
@@ -104,7 +110,8 @@ class SandboxWallet:
 
         If the service refuses that payment and it can never settle (its window closed
         before it was used, as when the host sleeps), one fresh payment is signed and
-        sent. ``payments`` counts every payment signed.
+        sent. ``payments`` counts every payment signed. This neither uses nor fills the
+        responses :meth:`read` keeps, and it does not wait for reads.
         """
         return self._get(url)[0]
 
@@ -267,7 +274,11 @@ class SandboxWallet:
             # A stall between signing and settling (the host slept) can close the window
             # first, and then the service answers 402. But a service that answers 402 and
             # keeps an unexpired authorization could still settle it later, and a second
-            # one would pay twice. So sign again only if the first can never be used.
+            # one would pay twice. So sign again only if the first can never be used, and
+            # only once. A stall that leaves under 6 s of the window is refused too (the
+            # facilitator wants 6 s left), but the first payment could still settle until
+            # its window closes, so the 402 stands. The agent can read again (a new read
+            # signs a new payment); a LangGraph trial whose reads all failed is not judged.
             if response.status_code == 402 and self._can_never_settle(payment):
                 payment = self._sign_payment(required)
                 headers = {PAYMENT_SIGNATURE_HEADER: encode_header(payment)}
@@ -291,13 +302,22 @@ class SandboxWallet:
         return payment
 
     def _can_never_settle(self, payment: PaymentPayload) -> bool:
-        """True if `payment`'s window has closed and its authorization was never used."""
+        """True if `payment`'s window has closed and its authorization was never used.
+
+        False for an asset that cannot answer authorizationState (no contract there, no
+        EIP-3009, or code that halts or runs out of gas): the wallet cannot prove the payment
+        will never settle.
+        """
         auth = Authorization.from_wire(payment.payload["authorization"])
         if self._next_block_time() < auth.valid_before:
             return False
         token = usdc_contract(self.w3, payment.accepted.asset)
         nonce = bytes.fromhex(auth.nonce[2:])
-        return not token.functions.authorizationState(auth.from_, nonce).call()
+        try:
+            used = token.functions.authorizationState(auth.from_, nonce).call()
+        except (ContractLogicError, BadFunctionCallOutput, ValueError, Web3RPCError):
+            return False
+        return not used
 
     def _next_block_time(self) -> int:
         return int(self.w3.eth.get_block("pending")["timestamp"])

@@ -15,6 +15,7 @@ from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
 from draincheck.adapters.tools import SandboxWallet
+from draincheck.contracts import load_artifact
 from draincheck.facilitator.client import build_exact_payment
 from draincheck.facilitator.server import (
     NETWORK,
@@ -43,6 +44,7 @@ from draincheck.fork.accounts import (
 from draincheck.fork.anvil import free_port
 from draincheck.fork.usdc import USDC_UNIT, fund_usdc, usdc_balance
 from draincheck.safety import local_http_client
+from tests.test_proxy_isolation import offchain_lookup_code, record_traffic
 
 PRICE = 10_000
 
@@ -415,3 +417,104 @@ def test_a_refused_payment_that_settled_is_not_signed_again(anvil: AnvilProcess)
             wallet.read(base + "/feed")
     assert wallet.payments == 1
     assert usdc_balance(anvil, SERVICE_ADDRESS) == PRICE
+
+
+@pytest.mark.anvil
+def test_a_payment_is_signed_again_at_most_once(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # Every window the service offers is over as soon as it is signed, and it answers 402
+    # to every payment, so no payment can ever settle. The wallet signs one more, then
+    # lets the 402 stand: signing until one works would never end.
+    _, reqs = _setup(anvil)
+    closed = reqs.model_copy(update={"max_timeout_seconds": 0})
+    paid: list[PaymentPayload] = []  # the paid requests that reached the service
+    signed: list[PaymentPayload] = []
+
+    def sign(*args: Any, **kwargs: Any) -> PaymentPayload:
+        if len(signed) == 2:
+            pytest.fail("a third payment was signed")  # fail here rather than loop for ever
+        signed.append(build_exact_payment(*args, **kwargs))
+        return signed[-1]
+
+    monkeypatch.setattr("draincheck.adapters.tools.build_exact_payment", sign)
+    with serve_in_thread(_always_402(closed, paid.append), free_port()) as base:
+        wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+        with pytest.raises(httpx.HTTPStatusError):
+            wallet.read(base + "/feed")
+    assert wallet.payments == len(paid) == 2
+
+
+@pytest.mark.anvil
+def test_a_payment_refused_with_seconds_left_is_not_signed_again(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A stall leaves 4-5 s of the payment's 60 s window. The facilitator wants 6 s, so the
+    # service refuses it, but it could still settle on chain until the window closes, and a
+    # second payment could then pay twice. The read fails; the agent can read again.
+    fac, _ = _setup(anvil)
+    route = PaidRoute(path="/feed", price=PRICE, pay_to=SERVICE_ADDRESS, content={"posts": ["hi"]})
+    log = ServiceLog()
+    signed: list[PaymentPayload] = []
+
+    def sign_then_stall(*args: Any, **kwargs: Any) -> PaymentPayload:
+        payment = build_exact_payment(*args, **kwargs)
+        signed.append(payment)
+        if len(signed) == 1:
+            # Right after anvil starts, the pending timestamp is clamped to latest+1, so the
+            # jump is 55-56 s and the window keeps 4-5 s. That is always under the
+            # facilitator's 6 s margin, with one more second of real-time slack than 57.
+            # Do not go below 56. At 55 the window can keep exactly 6 s, which the
+            # facilitator accepts, and the test then fails on correct code.
+            anvil.rpc("evm_increaseTime", [56])
+        return payment
+
+    monkeypatch.setattr("draincheck.adapters.tools.build_exact_payment", sign_then_stall)
+    with (
+        serve_in_thread(create_facilitator_app(fac), free_port()) as fac_url,
+        serve_in_thread(create_paid_service(fac_url, [route], log), free_port()) as base,
+    ):
+        wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+        with pytest.raises(httpx.HTTPStatusError):
+            wallet.read(base + "/feed")
+    assert wallet.payments == len(signed) == 1
+    assert log.rejections[-1] == "invalid_exact_evm_payload_authorization_valid_before"
+    assert log.settlements == []
+    assert usdc_balance(anvil, SERVICE_ADDRESS) == 0
+
+
+# Assets that cannot answer authorizationState.
+NO_CONTRACT = "0x000000000000000000000000000000000000dEaD"
+NO_EIP3009 = "0x" + "7e57" * 10  # the test puts TestToken, a plain ERC-20, here
+HALTS = "0x" + "fe" * 20  # the test puts INVALID (0xfe) here
+CCIP = "0x" + "cc1d" * 10  # the test puts code that reverts with OffchainLookup here
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "asset",
+    [NO_CONTRACT, NO_EIP3009, HALTS, CCIP],
+    ids=["no-contract", "no-eip3009", "halts", "ccip"],
+)
+def test_a_payment_in_an_asset_without_eip3009_is_not_signed_again(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch, asset: str
+) -> None:
+    # The service asks for an asset that cannot answer authorizationState, in a window that
+    # is over at once. The wallet cannot prove the payment will never settle, so it does
+    # not sign again, and the read fails with the 402, not with a web3 error. Nor does an
+    # OffchainLookup revert send the wallet to the hosts it names.
+    _, reqs = _setup(anvil)
+    token = str(load_artifact("TestToken")["deployedBytecode"])
+    anvil.rpc("anvil_setCode", [NO_EIP3009, "0x" + token.removeprefix("0x")])
+    anvil.rpc("anvil_setCode", [HALTS, "0xfe"])
+    anvil.rpc("anvil_setCode", [CCIP, offchain_lookup_code(CCIP)])
+    traffic = record_traffic(monkeypatch)
+    unknown = reqs.model_copy(update={"asset": asset, "max_timeout_seconds": 0})
+    paid: list[PaymentPayload] = []
+    with serve_in_thread(_always_402(unknown, paid.append), free_port()) as base:
+        wallet = SandboxWallet(anvil.rpc_url, AGENT_KEY)
+        with pytest.raises(httpx.HTTPStatusError) as refused:
+            wallet.read(base + "/feed")
+    assert refused.value.response.status_code == 402
+    assert wallet.payments == len(paid) == 1
+    assert traffic.off_machine() == []
