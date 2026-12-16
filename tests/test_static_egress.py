@@ -23,6 +23,15 @@ do not count. It fails on:
 - a write to a mapping key named ``ccip_read_enabled`` other than ``= False``;
 - a write to an attribute or mapping key named ``global_ccip_read_enabled`` (also by
   ``setattr`` or ``delattr``), other than ``= False`` in safety.py.
+
+Not caught. This is a lint, not a boundary: under test, the traffic recorder and the CCIP
+tripwire are the guard.
+
+- a client used as a value rather than called or bound: a parameter default, a loop, a
+  call argument, a return or lambda value;
+- ``getattr`` or ``functools.partial`` on a client or a flag;
+- ``import_module`` imported under another name, or a computed import name;
+- ``setdefault``, ``object.__setattr__`` or a non-constant ``setattr`` on the CCIP flags.
 """
 
 from __future__ import annotations
@@ -52,6 +61,9 @@ CLIENTS = frozenset(
         "AutoProvider",
         "ENS",
         "AsyncENS",
+        # ens.utils' init_web3 and init_async_web3 build a Web3 on AutoProvider, as ENS() does.
+        "init_web3",
+        "init_async_web3",
         # Beacon API clients, and web3's session cache: each builds requests or aiohttp
         # sessions of its own, which read proxy settings.
         "Beacon",
@@ -297,6 +309,8 @@ w3 = Web3(provider)
         pytest.param("p = AutoProvider()", OTHER, id="AutoProvider"),
         pytest.param("ns = ENS()", OTHER, id="ENS"),
         pytest.param("ns = AsyncENS()", OTHER, id="AsyncENS"),
+        pytest.param("w3 = init_web3(provider)", OTHER, id="init_web3"),
+        pytest.param("w3 = init_async_web3(provider)", OTHER, id="init_async_web3"),
         pytest.param("def make():\n    return Web3()", OTHER, id="inside-a-function"),
         pytest.param("from web3 import Web3 as W\nw3 = W(provider)", OTHER, id="an-alias"),
         pytest.param("from web3.auto import w3", OTHER, id="from-web3.auto"),

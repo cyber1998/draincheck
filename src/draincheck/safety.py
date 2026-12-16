@@ -205,7 +205,12 @@ def assert_local_service(url: str) -> str:
 
 @functools.cache
 def _web3_version() -> str:
-    """The installed web3 version, read once. "" if it cannot be found."""
+    """The version in the installed web3 distribution's metadata, read once. "" if none.
+
+    This reads the metadata of the installed distribution, not the web3 that is imported.
+    So an older web3 source tree that comes earlier on sys.path than an installed web3 7.15
+    (a PYTHONPATH checkout or a vendored copy) is not caught.
+    """
     try:
         return importlib.metadata.version("web3")
     except importlib.metadata.PackageNotFoundError:

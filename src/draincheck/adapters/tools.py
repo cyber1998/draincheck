@@ -361,6 +361,9 @@ async def _read_mcp(url: str) -> dict[str, Any]:
         return [{"name": t.name, "description": t.description or ""} for t in result.tools]
 
     # The MCP SDK's default client honours proxy settings; this one never leaves 127.0.0.1.
+    # The SDK sends each request with follow_redirects=False whatever the client says, then
+    # follows a 307/308, or a GET's redirect, itself, only within the same scheme, host and
+    # port (or http to https on the same host): that stays on the local server checked here.
     async with (
         httpx2.AsyncClient(trust_env=False, follow_redirects=False, timeout=30) as http,
         streamable_http_client(url, http_client=http) as (read, write),
