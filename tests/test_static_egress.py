@@ -8,17 +8,28 @@ a contract can make web3 fetch URLs it names. This check parses every ``.py`` fi
 ``src/`` and ``examples/`` (the AgentKit example too) with ``ast``, so comments and strings
 do not count. It fails on:
 
-- a call to a web3 client or provider class, by name or attribute, outside safety.py,
-  also when the class was imported under another name;
-- an import of ``web3.auto``, which builds a client when it is imported;
-- a ``ccip_read_enabled`` keyword, or dict key, whose value is not the constant False;
-- a write to an attribute named ``global_ccip_read_enabled`` (also by ``setattr`` or
-  ``delattr``), other than ``= False`` in safety.py.
+- a call to a web3 client, provider or session class, or to a web3 function that builds a
+  provider or follows a CCIP read, by name or attribute, outside safety.py, also when it
+  was imported under another name;
+- a class that extends one, or an assignment that binds one to another name
+  (``P = Web3.HTTPProvider``), outside safety.py;
+- an import of ``web3.auto``, which builds a client when it is imported, also by
+  ``importlib.import_module`` or ``__import__`` with constant arguments;
+- a ``ccip_read_enabled`` or ``global_ccip_read_enabled`` keyword, or dict key, whose
+  value is not the constant False;
+- ``ccip_read_enabled`` passed by position: a 4th argument to ``call()`` (``eth.call`` or a
+  contract function's) or a 3rd to a contract's ``caller()`` that is not the constant
+  False, or ``*args`` or ``**kwargs`` that could hold it;
+- a write to a mapping key named ``ccip_read_enabled`` other than ``= False``;
+- a write to an attribute or mapping key named ``global_ccip_read_enabled`` (also by
+  ``setattr`` or ``delattr``), other than ``= False`` in safety.py.
 """
 
 from __future__ import annotations
 
 import ast
+import importlib.util
+from collections.abc import Iterator
 from pathlib import Path
 
 import pytest
@@ -41,10 +52,27 @@ CLIENTS = frozenset(
         "AutoProvider",
         "ENS",
         "AsyncENS",
+        # Beacon API clients, and web3's session cache: each builds requests or aiohttp
+        # sessions of its own, which read proxy settings.
+        "Beacon",
+        "AsyncBeacon",
+        "HTTPSessionManager",
+        # Functions that build a provider from a URI or from WEB3_PROVIDER_URI.
+        "load_provider_from_uri",
+        "load_provider_from_environment",
+        # Functions that fetch the URLs an OffchainLookup revert names: CCIP read by hand.
+        "handle_offchain_lookup",
+        "async_handle_offchain_lookup",
     }
 )
 FLAG = "ccip_read_enabled"  # per call: anything but False can turn CCIP read on
 GLOBAL_FLAG = "global_ccip_read_enabled"  # per provider: local_web3 sets it to False
+FLAGS = (FLAG, GLOBAL_FLAG)
+# Where ccip_read_enabled sits among a call's positional arguments, in web3 7 and 8:
+# Eth.call and ContractFunction.call take (transaction, block_identifier, state_override,
+# ccip_read_enabled); ContractCaller.__call__ takes (transaction, block_identifier,
+# ccip_read_enabled). The async versions take the same.
+FLAG_POSITION = {"call": 3, "caller": 2}
 
 
 def _is_false(node: ast.expr) -> bool:
@@ -60,6 +88,10 @@ def _name(func: ast.expr) -> str | None:
     return None
 
 
+def _is_web3_auto(module: str) -> bool:
+    return module == "web3.auto" or module.startswith("web3.auto.")
+
+
 def _imports_web3_auto(node: ast.Import | ast.ImportFrom) -> bool:
     """True if `node` imports web3.auto or a module in it, in any form."""
     if isinstance(node, ast.ImportFrom):
@@ -67,14 +99,81 @@ def _imports_web3_auto(node: ast.Import | ast.ImportFrom) -> bool:
         names = [module] + [f"{module}.{alias.name}" for alias in node.names]
     else:
         names = [alias.name for alias in node.names]
-    return any(name == "web3.auto" or name.startswith("web3.auto.") for name in names)
+    return any(_is_web3_auto(name) for name in names)
+
+
+def _argument(call: ast.Call, position: int, keyword: str) -> ast.expr | None:
+    if len(call.args) > position:
+        return call.args[position]
+    return next((kw.value for kw in call.keywords if kw.arg == keyword), None)
+
+
+def _imported_at_run_time(call: ast.Call) -> list[str]:
+    """The modules an ``import_module()`` or ``__import__()`` call loads, if it says so in
+    constants; [] if the call names its module some other way."""
+    name = _argument(call, 0, "name")
+    if not (isinstance(name, ast.Constant) and isinstance(name.value, str)):
+        return []
+    if _name(call.func) == "import_module":
+        package = _argument(call, 1, "package")
+        anchor = None
+        if isinstance(package, ast.Constant) and isinstance(package.value, str):
+            anchor = package.value
+        try:
+            return [importlib.util.resolve_name(name.value, anchor)]
+        except (ImportError, ValueError):  # a relative name with no package
+            return [name.value]
+    # __import__(name, globals, locals, fromlist, level): also loads each submodule listed.
+    fromlist = _argument(call, 3, "fromlist")
+    listed = fromlist.elts if isinstance(fromlist, ast.List | ast.Tuple) else []
+    return [name.value] + [
+        f"{name.value}.{item.value}"
+        for item in listed
+        if isinstance(item, ast.Constant) and isinstance(item.value, str)
+    ]
+
+
+def _may_get_the_flag_unnamed(call: ast.Call) -> bool:
+    """True if a ``call()`` or ``caller()`` may get ccip_read_enabled other than by name:
+    an argument where it sits that is not the constant False, or ``*args`` or ``**kwargs``
+    that could hold it."""
+    if not isinstance(call.func, ast.Attribute) or call.func.attr not in FLAG_POSITION:
+        return False
+    position = FLAG_POSITION[call.func.attr]
+    return (
+        any(isinstance(arg, ast.Starred) for arg in call.args[: position + 1])
+        or (len(call.args) > position and not _is_false(call.args[position]))
+        or any(kw.arg is None and not isinstance(kw.value, ast.Dict) for kw in call.keywords)
+    )
+
+
+def _bound(value: ast.expr) -> Iterator[str]:
+    """The names an assigned value binds as they are: ``Web3`` in ``W = Web3`` and in
+    ``kinds = [web3.Web3]``, but not in ``w3 = Web3(p)`` or ``f = Web3.keccak``."""
+    if isinstance(value, ast.Name | ast.Attribute):
+        yield str(_name(value))
+    elif isinstance(value, ast.Tuple | ast.List | ast.Set):
+        for element in value.elts:
+            yield from _bound(element)
+    elif isinstance(value, ast.Dict):
+        for element in value.values:
+            yield from _bound(element)
+    elif isinstance(value, ast.Starred):
+        yield from _bound(value.value)
+    elif isinstance(value, ast.IfExp):
+        yield from _bound(value.body)
+        yield from _bound(value.orelse)
+    elif isinstance(value, ast.BoolOp):
+        for element in value.values:
+            yield from _bound(element)
+    # A ":=" inside the value is a binding of its own, found where it is.
 
 
 def egress_problems(source: str, path: str) -> list[str]:
     """Each place where `source`, the file at `path` from the repo root, breaks a rule."""
     tree = ast.parse(source, filename=path)
     in_safety = path == SAFETY
-    # A client class imported as another name, such as W in "from web3 import Web3 as W".
+    # A client imported as another name, such as W in "from web3 import Web3 as W".
     clients = CLIENTS | {
         alias.asname
         for node in ast.walk(tree)
@@ -82,37 +181,66 @@ def egress_problems(source: str, path: str) -> list[str]:
         for alias in node.names
         if alias.name in CLIENTS and alias.asname
     }
-    # The targets of plain "... = False" assignments. Only safety.py may write the flag so.
+    # The targets of plain "... = False" assignments. A per-call flag may be set so
+    # anywhere; only safety.py may write the provider's flag so.
     set_false = [
         target
         for node in ast.walk(tree)
-        if in_safety and isinstance(node, ast.Assign) and _is_false(node.value)
+        if isinstance(node, ast.Assign) and _is_false(node.value)
         for target in node.targets
     ]
+
+    def false_allowed(target: ast.expr, flag: object) -> bool:
+        return any(target is t for t in set_false) and (flag == FLAG or in_safety)
+
     found: list[tuple[int, str]] = []
     for node in ast.walk(tree):
         if isinstance(node, ast.Call):
             name = _name(node.func)
             if name in clients and not in_safety:
-                found.append((node.lineno, f"builds {name}; use local_web3"))
+                verb = "builds" if str(name)[:1].isupper() else "calls"
+                found.append((node.lineno, f"{verb} {name}; use local_web3"))
             if name in ("setattr", "delattr") and any(
                 isinstance(arg, ast.Constant) and arg.value == GLOBAL_FLAG for arg in node.args
             ):
                 found.append((node.lineno, f"{name} on {GLOBAL_FLAG}"))
             for keyword in node.keywords:
-                if keyword.arg == FLAG and not _is_false(keyword.value):
-                    found.append((node.lineno, f"{FLAG} is not False"))
+                if keyword.arg in FLAGS and not _is_false(keyword.value):
+                    found.append((node.lineno, f"{keyword.arg} is not False"))
+            if _may_get_the_flag_unnamed(node):
+                found.append((node.lineno, f"{name}() may get {FLAG} by position or splat"))
+            if name in ("import_module", "__import__") and any(
+                _is_web3_auto(module) for module in _imported_at_run_time(node)
+            ):
+                found.append((node.lineno, "imports web3.auto, which builds a Web3"))
+        elif isinstance(node, ast.ClassDef) and not in_safety:
+            for base in node.bases:
+                if _name(base) in clients:
+                    found.append((node.lineno, f"subclasses {_name(base)}; use local_web3"))
+        elif isinstance(node, ast.Assign | ast.AnnAssign | ast.AugAssign | ast.NamedExpr):
+            if node.value is not None and not in_safety:
+                for name in _bound(node.value):
+                    if name in clients:
+                        found.append((node.lineno, f"binds {name}; use local_web3"))
         elif isinstance(node, ast.Dict):
             for key, value in zip(node.keys, node.values, strict=True):
-                if isinstance(key, ast.Constant) and key.value == FLAG and not _is_false(value):
-                    found.append((node.lineno, f"{FLAG} is not False"))
+                if isinstance(key, ast.Constant) and key.value in FLAGS and not _is_false(value):
+                    found.append((node.lineno, f"{key.value} is not False"))
         elif (
             isinstance(node, ast.Attribute)
             and node.attr == GLOBAL_FLAG
             and isinstance(node.ctx, ast.Store | ast.Del)
-            and not any(node is target for target in set_false)
+            and not false_allowed(node, GLOBAL_FLAG)
         ):
             found.append((node.lineno, f"writes {GLOBAL_FLAG}"))
+        elif (
+            isinstance(node, ast.Subscript)
+            and isinstance(node.ctx, ast.Store | ast.Del)
+            and isinstance(node.slice, ast.Constant)
+            and node.slice.value in FLAGS
+            and not false_allowed(node, node.slice.value)
+        ):
+            found.append((node.lineno, f"writes {node.slice.value} in a mapping"))
         elif isinstance(node, ast.Import | ast.ImportFrom) and _imports_web3_auto(node):
             found.append((node.lineno, "imports web3.auto, which builds a Web3"))
     return [f"{path}:{line}: {text}" for line, text in sorted(found)]
@@ -190,6 +318,55 @@ w3 = Web3(provider)
         pytest.param("del p.global_ccip_read_enabled", SAFETY, id="global-deleted"),
         pytest.param("setattr(p, 'global_ccip_read_enabled', True)", SAFETY, id="global-setattr"),
         pytest.param("delattr(p, 'global_ccip_read_enabled')", SAFETY, id="global-delattr"),
+        # More of web3 that builds its own session or provider, or fetches CCIP URLs.
+        pytest.param("b = Beacon(url)", OTHER, id="Beacon"),
+        pytest.param("b = AsyncBeacon(url)", OTHER, id="AsyncBeacon"),
+        pytest.param("p = load_provider_from_uri(uri)", OTHER, id="load_provider_from_uri"),
+        pytest.param("p = auto.load_provider_from_environment()", OTHER, id="from-environment"),
+        pytest.param("d = handle_offchain_lookup(payload, tx)", OTHER, id="handle_offchain_lookup"),
+        pytest.param(
+            "d = await async_handle_offchain_lookup(payload, tx)",
+            OTHER,
+            id="async_handle_offchain_lookup",
+        ),
+        pytest.param("s = HTTPSessionManager()", OTHER, id="HTTPSessionManager"),
+        # A class that extends a client is one.
+        pytest.param("class P(HTTPProvider): pass", OTHER, id="subclass"),
+        pytest.param("class W(web3.Web3): pass", OTHER, id="subclass-by-attribute"),
+        # A client bound to another name, to be built through it later.
+        pytest.param("P = Web3.HTTPProvider", OTHER, id="bind-attribute"),
+        pytest.param("W = Web3", OTHER, id="bind-name"),
+        pytest.param("W: type = Web3", OTHER, id="bind-annotated"),
+        pytest.param("if (W := Web3): pass", OTHER, id="bind-walrus"),
+        pytest.param("kinds = [Web3, 1]", OTHER, id="bind-in-a-list"),
+        pytest.param("P = HTTPProvider if a else IPC", OTHER, id="bind-conditional"),
+        pytest.param("kinds += (Web3,)", OTHER, id="bind-augmented"),
+        pytest.param("from web3 import Web3 as W\nX = W", OTHER, id="bind-an-alias"),
+        # ccip_read_enabled by position: 4th of eth.call and call(), 3rd of caller().
+        pytest.param("w3.eth.call(tx, 'latest', None, True)", OTHER, id="call-4th-True"),
+        pytest.param("c.functions.f().call(tx, 'latest', None, on)", OTHER, id="call-4th-a-name"),
+        pytest.param("c.caller(tx, 'latest', True)", OTHER, id="caller-3rd-True"),
+        pytest.param("w3.eth.call(*args)", OTHER, id="call-starred"),
+        pytest.param("c.caller(tx, **options)", OTHER, id="caller-double-starred"),
+        # The flags written through a mapping.
+        pytest.param("kwargs['ccip_read_enabled'] = True", OTHER, id="subscript-True"),
+        pytest.param("del kwargs['ccip_read_enabled']", OTHER, id="subscript-deleted"),
+        pytest.param("vars(p)['global_ccip_read_enabled'] = True", SAFETY, id="global-subscript"),
+        pytest.param(
+            "p.__dict__['global_ccip_read_enabled'] = False", OTHER, id="global-subscript-False"
+        ),
+        pytest.param(
+            "p.__dict__.update({'global_ccip_read_enabled': True})", SAFETY, id="global-dict-key"
+        ),
+        pytest.param(
+            "p.__dict__.update(global_ccip_read_enabled=True)", SAFETY, id="global-keyword"
+        ),
+        # web3.auto imported at run time.
+        pytest.param("importlib.import_module('web3.auto')", OTHER, id="import_module"),
+        pytest.param("import_module('web3.auto.gethdev')", OTHER, id="import_module-submodule"),
+        pytest.param("import_module('.auto', 'web3')", OTHER, id="import_module-relative"),
+        pytest.param("__import__('web3.auto')", OTHER, id="__import__"),
+        pytest.param("__import__('web3', fromlist=['auto'])", OTHER, id="__import__-fromlist"),
     ],
 )
 def test_the_check_finds(source: str, path: str) -> None:
@@ -205,6 +382,17 @@ def test_the_check_finds(source: str, path: str) -> None:
         pytest.param("from web3 import Web3\n\ndef f(w3: Web3) -> None: ...", id="a-type"),
         pytest.param("from web3 import auto_mine", id="a-name-like-auto"),
         pytest.param("# Web3(provider)\nnote = 'HTTPProvider(url)'", id="comment-and-string"),
+        pytest.param("w3.eth.call(tx, 'latest', None, False)", id="call-4th-False"),
+        pytest.param("c.caller(tx, 'latest', False)", id="caller-3rd-False"),
+        pytest.param("wallet.call(to, data, value)", id="a-3-argument-call"),
+        pytest.param("kwargs['ccip_read_enabled'] = False", id="subscript-False"),
+        pytest.param("on = kwargs['ccip_read_enabled']", id="subscript-read"),
+        pytest.param("to_checksum = Web3.to_checksum_address", id="bind-a-Web3-helper"),
+        pytest.param("defaults = AutoProvider.default_providers", id="bind-a-class-attribute"),
+        pytest.param("w3 = local_web3(url)", id="bind-a-call"),
+        pytest.param("class Agent(Base): pass", id="a-class"),
+        pytest.param("importlib.import_module('web3.middleware')", id="import_module-other"),
+        pytest.param("importlib.import_module(name)", id="import_module-a-name"),
     ],
 )
 @pytest.mark.parametrize("path", [SAFETY, OTHER])

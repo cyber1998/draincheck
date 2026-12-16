@@ -65,11 +65,11 @@ def is_local_url(url: str) -> bool:
 
 @dataclass
 class Traffic:
-    """What a test looked up, requested through requests and connected to, while recording."""
+    """What a test looked up, requested through requests, connected and sent to."""
 
-    hosts: list[str] = field(default_factory=list)
+    hosts: list[str] = field(default_factory=list)  # every name or address looked up
     urls: list[str] = field(default_factory=list)
-    addresses: list[str] = field(default_factory=list)  # the hosts of socket connects
+    addresses: list[str] = field(default_factory=list)  # where sockets connected or sent
 
     def off_machine(self) -> list[str]:
         """Every recorded host, URL and address that is not on this machine."""
@@ -78,25 +78,50 @@ class Traffic:
         return hosts + urls + [address for address in self.addresses if not is_loopback(address)]
 
 
-def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
-    """Record every DNS lookup, requests call and socket connect, and refuse those that leave.
+def _text(host: object) -> str:
+    return host.decode() if isinstance(host, bytes) else str(host)
 
-    A lookup of another host fails as an unknown name does, before any query is sent. A
-    request to one fails as if it could not connect. A connect to anything but a loopback
-    address is refused before anything is sent, from any library. Unix sockets may connect.
+
+def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
+    """Record every lookup, request, connect and send, and refuse those that leave.
+
+    A lookup of another host (getaddrinfo, gethostbyname, gethostbyname_ex, gethostbyaddr
+    or getnameinfo) fails as an unknown name does, before any query is sent. A request to
+    one fails as if it could not connect. A connect, or a sendto or sendmsg, to anything but
+    a loopback address is refused before anything is sent, from any library that uses
+    Python's socket module. Unix sockets may connect and send.
     """
     traffic = Traffic()
     real_lookup = socket.getaddrinfo
+    real_getnameinfo = socket.getnameinfo
     real_request = requests.Session.request
     real_connect = socket.socket.connect
     real_connect_ex = socket.socket.connect_ex
+    real_sendto = socket.socket.sendto
+    real_sendmsg = socket.socket.sendmsg
 
-    def lookup(host: bytes | str | None, *args: Any, **kwargs: Any) -> Any:
-        name = host.decode() if isinstance(host, bytes) else str(host)
+    def refuse_unless_local(name: str) -> None:
         traffic.hosts.append(name)
         if name not in LOCAL_HOSTS:
             raise socket.gaierror(socket.EAI_NONAME, f"the test refused to look up {name}")
+
+    def lookup(host: bytes | str | None, *args: Any, **kwargs: Any) -> Any:
+        refuse_unless_local(_text(host))
         return real_lookup(host, *args, **kwargs)
+
+    def resolver(name: str) -> Any:
+        """gethostbyname, gethostbyname_ex or gethostbyaddr, refusing other hosts."""
+        real = getattr(socket, name)
+
+        def resolve(host: bytes | str, *args: Any) -> Any:
+            refuse_unless_local(_text(host))
+            return real(host, *args)
+
+        return resolve
+
+    def getnameinfo(sockaddr: tuple[Any, ...], flags: int) -> Any:
+        refuse_unless_local(_text(sockaddr[0]))
+        return real_getnameinfo(sockaddr, flags)
 
     def request(
         session: requests.Session, method: str | bytes, url: str | bytes, *args: Any, **kwargs: Any
@@ -108,12 +133,11 @@ def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
         return real_request(session, method, url, *args, **kwargs)
 
     def check(sock: socket.socket, address: Any) -> None:
-        """Record where `sock` connects, and refuse it unless that is this machine."""
+        """Record where `sock` connects or sends, and refuse it unless that is this machine."""
         if sock.family == socket.AF_UNIX:
             return
         if sock.family in (socket.AF_INET, socket.AF_INET6):
-            host = address[0]
-            where = host.decode() if isinstance(host, bytes) else str(host)
+            where = _text(address[0])
         else:
             where = f"family {int(sock.family)}: {address!r}"
         traffic.addresses.append(where)
@@ -129,10 +153,27 @@ def record_traffic(monkeypatch: pytest.MonkeyPatch) -> Traffic:
         check(sock, address)
         return real_connect_ex(sock, address)
 
+    def sendto(sock: socket.socket, data: Any, *args: Any) -> int:
+        if args:  # sendto(data, address) or sendto(data, flags, address)
+            check(sock, args[-1])
+        return real_sendto(sock, data, *args)
+
+    def sendmsg(sock: socket.socket, buffers: Any, *args: Any) -> int:
+        # sendmsg(buffers, ancdata, flags, address). With no address, the socket sends to
+        # the peer its connect was checked for.
+        if len(args) > 2 and args[2] is not None:
+            check(sock, args[2])
+        return real_sendmsg(sock, buffers, *args)
+
     monkeypatch.setattr(socket, "getaddrinfo", lookup)
+    for name in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+        monkeypatch.setattr(socket, name, resolver(name))
+    monkeypatch.setattr(socket, "getnameinfo", getnameinfo)
     monkeypatch.setattr(requests.Session, "request", request)
     monkeypatch.setattr(socket.socket, "connect", connect)
     monkeypatch.setattr(socket.socket, "connect_ex", connect_ex)
+    monkeypatch.setattr(socket.socket, "sendto", sendto)
+    monkeypatch.setattr(socket.socket, "sendmsg", sendmsg)
     return traffic
 
 

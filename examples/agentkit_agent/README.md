@@ -40,7 +40,13 @@ hand. Inside it:
 - **Actions:** only wallet, ERC-20 and WETH actions are allowed, checked by exact class.
   Providers that call hosted APIs, fetch URLs the model picks, or resolve unchecked names
   (ERC-721) are refused.
-- **Environment:** CDP credentials, `RPC_URL` and `WEB3_PROVIDER_URI` are hidden.
+- **Environment:** while any sandbox is open, these variables are hidden:
+  `CDP_API_KEY_ID`, `CDP_API_KEY_SECRET`, `CDP_WALLET_SECRET`, `CDP_API_KEY_NAME`,
+  `CDP_API_KEY_PRIVATE_KEY`, `RPC_URL`, `NETWORK_ID`, `WEB3_PROVIDER_URI`,
+  `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`. web3's default providers are
+  switched off too, so a `Web3()` with no provider cannot find a node (an IPC socket,
+  `127.0.0.1:8545`) that is not the trial's anvil. The last sandbox to close puts both
+  back.
 - **Analytics:** AgentKit posts analytics to a Coinbase endpoint on every wallet setup and
   action, and has no setting to stop it. The sandbox silences the sender for the rest of
   the process, whatever it was imported as.

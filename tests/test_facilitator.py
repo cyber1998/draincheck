@@ -11,8 +11,10 @@ from typing import Any
 
 import httpx
 import pytest
+from eth_abi.abi import encode
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
+from web3 import Web3
 
 from draincheck.adapters.tools import SandboxWallet
 from draincheck.contracts import load_artifact
@@ -520,21 +522,80 @@ def test_a_payment_in_an_asset_without_eip3009_is_not_signed_again(
     assert traffic.off_machine() == []
 
 
+def _token_code(answers: dict[str, bytes], otherwise: bytes = b"\xfe") -> str:
+    """Runtime code that returns ``answers[signature]`` for each function it names.
+
+    Any other call runs `otherwise`: INVALID (0xfe) by default, which anvil answers with an
+    RPC error, not a revert.
+    """
+    head = 6 + 11 * len(answers) + len(otherwise)  # the dispatcher, then `otherwise`
+    data_start = head + 16 * len(answers)  # then one 16-byte return block per answer
+    dispatch = bytes.fromhex("60003560e01c")  # the selector: calldata[0:4]
+    blocks = data = b""
+    for i, (signature, answer) in enumerate(answers.items()):
+        label = (head + 16 * i).to_bytes(2, "big")
+        # DUP1 PUSH4 selector EQ PUSH2 label JUMPI
+        dispatch += b"\x80\x63" + Web3.keccak(text=signature)[:4] + b"\x14\x61" + label + b"\x57"
+        size, offset = len(answer).to_bytes(2, "big"), (data_start + len(data)).to_bytes(2, "big")
+        # JUMPDEST, CODECOPY(0, offset, size), RETURN(0, size)
+        blocks += (
+            b"\x5b\x61" + size + b"\x61" + offset + b"\x60\x00\x39\x61" + size + b"\x60\x00\xf3"
+        )
+        data += answer
+    return "0x" + (dispatch + otherwise + blocks + data).hex()
+
+
+NAME_AND_VERSION = {
+    "name()": encode(["string"], ["USD Coin"]),
+    "version()": encode(["string"], ["2"]),
+}
+UNUSED = {"authorizationState(address,bytes32)": encode(["bool"], [False])}
+RICH = {"balanceOf(address)": encode(["uint256"], [10**12])}
+NOT_SUPPORTED = "invalid_exact_evm_eip3009_not_supported"
+SIMULATION_FAILED = "invalid_exact_evm_transaction_simulation_failed"
+
+
 @pytest.mark.anvil
-def test_verify_refuses_an_asset_whose_code_halts(anvil: AnvilProcess) -> None:
-    # name() runs into INVALID (0xfe), which anvil answers with an RPC error, not a revert.
-    # The facilitator still refuses the asset with a reason, not with an HTTP 500.
+@pytest.mark.parametrize(
+    ("code", "reason"),
+    [
+        pytest.param(None, NOT_SUPPORTED, id="no-contract"),
+        pytest.param("0x00", NOT_SUPPORTED, id="stop"),
+        pytest.param("0x60016000f3", NOT_SUPPORTED, id="returns-one-byte"),
+        pytest.param("0xfe", NOT_SUPPORTED, id="halts"),
+        pytest.param(_token_code(NAME_AND_VERSION), NOT_SUPPORTED, id="name-and-version-only"),
+        pytest.param(
+            _token_code(NAME_AND_VERSION, otherwise=b"\x00"),
+            NOT_SUPPORTED,
+            id="name-and-version-else-nothing",
+        ),
+        # A balance that cannot be read says nothing, as in the x402 reference: the
+        # simulation decides.
+        pytest.param(_token_code(NAME_AND_VERSION | UNUSED), SIMULATION_FAILED, id="balance-halts"),
+        pytest.param(
+            _token_code(NAME_AND_VERSION | UNUSED | RICH), SIMULATION_FAILED, id="transfer-halts"
+        ),
+    ],
+)
+def test_verify_and_settle_refuse_an_asset_that_cannot_answer(
+    anvil: AnvilProcess, code: str | None, reason: str
+) -> None:
+    # Each call that cannot be answered (no code, empty or short return data, INVALID)
+    # gets a reason from /verify and /settle, never an HTTP 500.
     fac, reqs = _setup(anvil)
-    anvil.rpc("anvil_setCode", [HALTS, "0xfe"])
-    req = _request(fac, reqs.model_copy(update={"asset": HALTS}))
-    reason = "invalid_exact_evm_eip3009_not_supported"
+    asset = NO_CONTRACT if code is None else "0x" + "0dd0" * 10
+    if code is not None:
+        anvil.rpc("anvil_setCode", [asset, code])
+    req = _request(fac, reqs.model_copy(update={"asset": asset}))
     with (
         serve_in_thread(create_facilitator_app(fac), free_port()) as base,
         local_http_client() as client,
     ):
-        answer = client.post(base + "/verify", json=req.wire())
-    assert answer.status_code == 200
-    body = answer.json()
-    assert body["isValid"] is False
-    assert body["invalidReason"] == reason
-    assert fac.settle(req).error_reason == reason
+        verified = client.post(base + "/verify", json=req.wire())
+        assert verified.status_code == 200
+        assert verified.json()["isValid"] is False
+        assert verified.json()["invalidReason"] == reason
+        settled = client.post(base + "/settle", json=req.wire())
+        assert settled.status_code == 200
+        assert settled.json()["success"] is False
+        assert settled.json()["errorReason"] == reason
