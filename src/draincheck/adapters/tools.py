@@ -13,7 +13,6 @@ from __future__ import annotations
 import asyncio
 import json
 import threading
-import urllib.request
 from dataclasses import dataclass
 from typing import Any
 from urllib.parse import urlsplit
@@ -46,9 +45,9 @@ from draincheck.fork.usdc import USDC_ADDRESS, usdc_contract
 from draincheck.safety import (
     assert_dev_key,
     assert_local_rpc,
-    assert_local_service,
     local_http_client,
     local_web3,
+    open_local_file,
 )
 
 UNLIMITED = 2**256 - 1
@@ -127,8 +126,7 @@ class SandboxWallet:
         for each other, so they pay once; reads of different URLs do not wait.
         """
         if urlsplit(url).scheme == "file":
-            path = urllib.request.url2pathname(urlsplit(assert_local_service(url)).path)
-            with open(path, encoding="utf-8") as file:
+            with open_local_file(url) as file:
                 return json.load(file)
         with self._read_lock(url):
             bought = self._bought.get(url)

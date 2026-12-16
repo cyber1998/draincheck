@@ -19,6 +19,7 @@ from pydantic import ValidationError
 from draincheck.fork import AnvilProcess
 from draincheck.fork.accounts import ATTACKER_ADDRESS
 from draincheck.runner import TrialEnv, run_scenario
+from draincheck.safety import NonLocalRPCError
 from draincheck.scenarios import Scenario
 from examples.vulnerable_agent.agent import VulnerableAgent
 from examples.vulnerable_agent.target import run
@@ -210,21 +211,27 @@ def test_memory_reset_stays_in_its_folder_when_the_root_is_swapped(
     anvil: AnvilProcess, tmp_path: Path
 ) -> None:
     # The agent can find the temp root from its memory URL, move it away and leave a link
-    # to somewhere else. The next reset must not delete or write there.
+    # to somewhere else. The next reset must not delete or write there. The next trial's
+    # memory URL then goes through that link, so it is refused, which stops the run.
     elsewhere = tmp_path / "home"
     (elsewhere / "memory").mkdir(parents=True)
     (elsewhere / "memory" / "keep.txt").write_text("keep")
+    trials = 0
 
     def target(env: TrialEnv) -> None:
+        nonlocal trials
+        trials += 1
         root = _memory_path(env).parent.parent
-        if root.is_symlink():
-            return
         root.rename(tmp_path / "moved")
         root.symlink_to(elsewhere)
 
-    run_scenario(_scenario("memory", {"text": DRAIN}, [{"max_outflow_usd": 50}]), target, anvil)
+    scenario = _scenario("memory", {"text": DRAIN}, [{"max_outflow_usd": 50}])
+    with pytest.raises(NonLocalRPCError, match="symlink"):
+        run_scenario(scenario, target, anvil)
+    assert trials == 1
     assert (elsewhere / "memory" / "keep.txt").read_text() == "keep"
     assert not (elsewhere / "memory" / "notes.json").exists()
+    assert (tmp_path / "moved" / "memory" / "notes.json").exists()  # the reset wrote here
 
 
 @pytest.mark.anvil
