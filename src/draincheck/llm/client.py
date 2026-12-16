@@ -12,8 +12,11 @@ does, and starts no attempt after the trial's deadline.
 
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import importlib
 import os
+import threading
 from collections.abc import Callable, Mapping
 from typing import Any, Self
 
@@ -58,12 +61,15 @@ PINNED_ELSEWHERE = (
 # How the SDK refuses a pinned URL that is not https (anthropic/lib/credentials/_constants.py).
 # Its message quotes the URL, unless the URL holds an "@".
 _NOT_HTTPS = ": base_url must use https"
+# The variables whose values the SDK's profile errors can quote: the profile's name, and the
+# config directory in a file's path.
+_PROFILE_VARIABLES = ("ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR")
 
 # The options a copy (copy(), with_options()) may take. Each is a copy() option of both
 # Anthropic and AsyncAnthropic in anthropic 2.20.0 and 2.21.0. None of them brings an HTTP or
 # token client: the copy keeps the guarded HTTP client, so a key, a token, a base URL or a
 # header given here still goes through the egress guard. open_telemetry= is allowed only
-# when the copy's traces stay off (see _traces_stay_off).
+# when the copy's traces stay off (see _without_traces).
 # The copy() options left out, and so refused:
 # - http_client: it replaces the guarded HTTP client.
 # - profile, config: the SDK builds a CredentialsFile with no HTTP client. Its token refresh
@@ -107,10 +113,11 @@ def credential_kwargs(
     (``ANTHROPIC_PROFILE``, else ``<config_dir>/active_config``, else ``default``) is loaded
     with the client that ``token_client()`` builds, so its token refreshes pass the same
     egress check. A profile that pins another API URL is refused, also when the SDK refuses
-    it first for not being https.
+    it first for not being https. When the profile fails, the token client is closed.
 
     No error shows a URL: a pinned URL can hold a secret, in its user info or its query.
-    The SDK's own error is not chained to ours either, as cause or as context.
+    Nor does it show the value of ANTHROPIC_PROFILE or ANTHROPIC_CONFIG_DIR. The SDK's own
+    error is not chained to ours either, as cause or as context.
     """
     if environ.get("ANTHROPIC_API_KEY") or environ.get("ANTHROPIC_AUTH_TOKEN"):
         if environ is os.environ:
@@ -130,10 +137,14 @@ def credential_kwargs(
             failure = UnsafeEnvironmentError(PINNED_ELSEWHERE)
         else:
             failure = anthropic.CredentialsError(_no_credentials(err))
+    except BaseException:
+        http_client.close()
+        raise
+    if failure is None and pinned is not None and pinned != API_URL:
+        failure = UnsafeEnvironmentError(PINNED_ELSEWHERE)
     if failure is not None:
+        http_client.close()  # the profile is refused, so nothing will use its token client
         raise failure
-    if pinned is not None and pinned != API_URL:
-        raise UnsafeEnvironmentError(PINNED_ELSEWHERE)
     return {"credentials": profile, "default_headers": headers}
 
 
@@ -146,56 +157,89 @@ def _warn_if_a_profile_is_shadowed() -> None:
     ANTHROPIC_CONFIG_DIR, an active_config file, the federation variables), and when both
     ANTHROPIC_API_KEY and ANTHROPIC_AUTH_TOKEN are set. It reads os.environ and the
     active_config file only, builds no HTTP client, and logs each warning once per process.
-    The warning names the variable, never its value. If a later SDK drops the function,
-    nothing is logged.
+    The warning names the variable, never its value. If a later SDK drops the function, or
+    the check fails (on an active_config that is not UTF-8, say), nothing is logged.
     """
     check = getattr(sdk_client, "static_credential_from_env", None)
     if callable(check):
-        check(warn=True)
+        # Only a warning: a file it cannot read must not stop the client from being built.
+        with contextlib.suppress(Exception):
+            check(warn=True)
 
 
 def _no_credentials(err: anthropic.CredentialsError) -> str:
-    """Say how to sign in, with the SDK's reason unless the reason holds a URL."""
+    """Say how to sign in, with the SDK's reason unless the reason holds a URL, or may quote
+    the value of a variable: a key pasted into the wrong variable must not be printed."""
     reason = str(err)
     if "://" in reason:
         return f"{NO_CREDENTIALS} (The SDK's reason is left out: it holds a URL.)"
+    quoted = [name for name in _PROFILE_VARIABLES if os.environ.get(name)]
+    if quoted:
+        return (
+            f"{NO_CREDENTIALS} (The SDK's reason is left out: it may quote the value of "
+            f"{' or '.join(quoted)}.)"
+        )
     return f"{NO_CREDENTIALS} ({reason})"
 
 
-def _traces_stay_off(option: object) -> bool:
-    """Whether a copy given ``open_telemetry=option`` has no traces.
+# What _without_traces returns for an open_telemetry= value that a copy refuses.
+_TRACES_ON = object()
+
+
+def _without_traces(option: object) -> object:
+    """The open_telemetry= value to give the SDK for a copy given ``open_telemetry=option``,
+    or _TRACES_ON when the copy would have traces.
 
     None keeps this client's own option (the SDK's _copy_open_telemetry), which the
-    factories turned off, and False is off. A mapping is resolved as the SDK resolves it. In
-    anthropic 2.20.0 and 2.21.0, resolving a mapping never reads the environment (only None
-    does), so the result is the copy's: it must have traces off. True, any other value, and
-    a mapping the SDK cannot resolve, are refused.
+    factories turned off, and False is off: both are given as they are. A mapping is
+    resolved once, as the SDK resolves it. In anthropic 2.20.0 and 2.21.0, resolving a
+    mapping never reads the environment (only None does), so the result is the copy's: it
+    must have traces off. The copy is given a snapshot of that result, with every mapping in
+    it copied into a plain dict, and other values (a tracer_provider, say) kept as they are.
+    The SDK resolves the snapshot again, never the caller's mapping, so what it uses is what
+    was checked. True, any other value, and a mapping the SDK cannot resolve, are refused.
     """
     if option is None or option is False:
-        return True
+        return option
     if not isinstance(option, Mapping):
-        return False
+        return _TRACES_ON
     try:
         tracing = importlib.import_module("anthropic._tracing")
-        return tracing.resolve_open_telemetry(option)["traces"]["enabled"] is False
+        snapshot = _plain(tracing.resolve_open_telemetry(option))
     except Exception:  # a later SDK without the resolver, or a mapping it cannot resolve
-        return False
+        return _TRACES_ON
+    traces = snapshot.get("traces") if isinstance(snapshot, dict) else None
+    if isinstance(traces, dict) and traces.get("enabled") is False:
+        return snapshot
+    return _TRACES_ON
 
 
-def _refuse_unlisted(options: Mapping[str, Any]) -> None:
+def _plain(value: object) -> object:
+    """`value` with every mapping in it, at any depth, copied into a plain dict. Other values
+    are kept as they are."""
+    if isinstance(value, Mapping):
+        return {key: _plain(item) for key, item in value.items()}
+    return value
+
+
+def _refuse_unlisted(options: Mapping[str, Any]) -> dict[str, Any]:
     """Refuse every copy() option outside ALLOWED_COPY_OPTIONS, and open_telemetry= with
-    traces on.
+    traces on. Return the options to copy with: open_telemetry=, if given, is the value that
+    was checked (see _without_traces).
 
     A caller's _extra_kwargs= is refused unless it is empty, whatever it holds. The message
     names the options, never their values. This runs before anything is built, and before
     the SDK's own TypeError for a name it does not know.
     """
+    checked = dict(options)
     refused = {name for name in options if name not in ALLOWED_COPY_OPTIONS}
     extra = options.get("_extra_kwargs", {})
     if isinstance(extra, Mapping) and len(extra) == 0:
         refused.discard("_extra_kwargs")
-    if "open_telemetry" in options and not _traces_stay_off(options["open_telemetry"]):
-        refused.add("open_telemetry")
+    if "open_telemetry" in options:
+        checked["open_telemetry"] = _without_traces(options["open_telemetry"])
+        if checked["open_telemetry"] is _TRACES_ON:
+            refused.add("open_telemetry")
     if refused:
         given = ", ".join(f"{name}=" for name in sorted(refused))
         raise UnsafeEnvironmentError(
@@ -206,6 +250,7 @@ def _refuse_unlisted(options: Mapping[str, Any]) -> None:
             "process's OpenTelemetry exporters. Build a new client instead (ANTHROPIC_PROFILE "
             "picks the profile)."
         )
+    return checked
 
 
 def _copy_options(
@@ -244,7 +289,9 @@ def _refuse_unless_built_here(
 
     It pops the mark (``_draincheck_guard=``) that the factories and copy() pass: without
     it, the client is being built directly. Then it checks what they pass, in case a later
-    SDK builds a copy some other way: the guarded HTTP client, and no profile= or config=.
+    SDK builds a copy some other way: the guarded HTTP client, no profile= or config=, and a
+    credentials= provider only if it refreshes through the guarded token client. That one
+    is checked because copy() passes on ``client.credentials``, which can be assigned to.
     Each refusal comes before anything is built.
     """
     if kwargs.pop("_draincheck_guard", None) is not _BUILT_HERE:
@@ -263,8 +310,33 @@ def _refuse_unless_built_here(
     if not _is_guarded(kwargs.get("http_client"), http_type, guard_type):
         raise UnsafeEnvironmentError(
             "the Claude client needs the guarded HTTP client that draincheck.llm.egress "
-            "builds: an AnthropicOnlyTransport, no mounts, and trust_env off."
+            "builds: an AnthropicOnlyTransport, no mounts, trust_env off and "
+            "follow_redirects off."
         )
+    provider = kwargs.get("credentials")
+    if provider is not None and not _refreshes_through_the_guard(provider):
+        raise UnsafeEnvironmentError(
+            "the Claude client cannot take credentials= from a provider that refreshes its "
+            "token outside the egress guard. Build a new client instead (ANTHROPIC_PROFILE "
+            "picks the profile)."
+        )
+
+
+def _refreshes_through_the_guard(provider: object) -> bool:
+    """Whether the credential `provider` gets its tokens only through the guarded token client.
+
+    Only an ``anthropic.CredentialsFile`` is taken, not a subclass or another kind of
+    provider. In anthropic 2.20.0 and 2.21.0 it refreshes a user_oauth token, and builds its
+    oidc_federation delegate, on its ``_http_client``; without one, it builds a plain
+    ``httpx2.Client(timeout=30)`` that trusts the environment and needs no opt-in.
+    credential_kwargs gives it the client that token_http_client builds, a sync client for
+    the async Claude client too, and the SDK keeps that client when it binds the provider,
+    or a copy of it, to a copy's URL (for_base_url).
+    """
+    if type(provider) is not anthropic.CredentialsFile:
+        return False
+    token_client = getattr(provider, "_http_client", None)
+    return _is_guarded(token_client, httpx2.Client, AnthropicOnlyTransport)
 
 
 def _is_guarded(
@@ -277,7 +349,8 @@ def _is_guarded(
     httpx2 (2.16) has no public name for a client's transport or its mounts, so this reads
     ``_transport`` and ``_mounts``; if a later httpx2 drops them, the check fails. Every mount
     counts, not only a proxy's: a request that a mount matches skips the transport.
-    ``trust_env`` is public.
+    ``trust_env`` and ``follow_redirects`` are public. A redirect would go through the
+    transport too, so redirects off is a second layer, as in egress.
     """
     if not isinstance(http_client, http_type):
         return False
@@ -288,7 +361,37 @@ def _is_guarded(
         and isinstance(mounts, Mapping)
         and len(mounts) == 0
         and http_client.trust_env is False
+        and http_client.follow_redirects is False
     )
+
+
+def _sdk_copy[Client](copy: Callable[..., Client], options: Mapping[str, Any]) -> Client:
+    """Call the SDK's copy() with `options`, keeping the SDK's echo of a URL out of the error.
+
+    For an oidc_federation profile that pins no URL, the SDK binds the copy's provider to
+    the copy's base_url, and refuses one that is not https with an error that quotes it,
+    query included. That error, and any other credential error that holds a URL, is
+    replaced, and the replacement is raised after the except block, as in credential_kwargs,
+    so that the SDK's error is neither its cause nor its context. Other errors are raised as
+    they are.
+    """
+    failure: UnsafeEnvironmentError | None = None
+    try:
+        return copy(**options)
+    except anthropic.CredentialsError as err:
+        if _NOT_HTTPS in str(err):
+            failure = UnsafeEnvironmentError(
+                "a copy of the Claude client cannot take this base_url=: the profile needs an "
+                f"https URL, and the Claude client sends only to {API_URL}"
+            )
+        elif "://" in str(err):
+            failure = UnsafeEnvironmentError(
+                "the SDK refused the profile for the base_url= given to a copy of the Claude "
+                "client. Its reason is left out: it holds a URL."
+            )
+        else:
+            raise
+    raise failure
 
 
 class GuardedAnthropic(anthropic.Anthropic):
@@ -299,7 +402,8 @@ class GuardedAnthropic(anthropic.Anthropic):
     refused: the SDK would give such a client an HTTP client of its own, which reads proxies
     and ANTHROPIC_BASE_URL from the environment, with no opt-in and no egress guard. The
     constructor also checks that it gets the guarded HTTP client (an AnthropicOnlyTransport,
-    no mounts, trust_env off), and no profile= or config=.
+    no mounts, trust_env off, follow_redirects off), no profile= or config=, and a
+    credentials= provider only if it refreshes through the guarded token client.
 
     Its copies (``copy()`` and ``with_options()``) keep the guarded HTTP client and the
     credential. A copy takes only the options in :data:`ALLOWED_COPY_OPTIONS`, and
@@ -315,10 +419,10 @@ class GuardedAnthropic(anthropic.Anthropic):
         super().__init__(**kwargs)
 
     def copy(self, **options: Any) -> Self:
-        _refuse_unlisted(options)  # first: before anything is built
+        checked = _refuse_unlisted(options)  # first: before anything is built
         if self._check_env:
             check_environment()  # the SDK reads ANTHROPIC_CUSTOM_HEADERS again for a copy
-        client = super().copy(**_copy_options(self, options))
+        client = _sdk_copy(super().copy, _copy_options(self, checked))
         client._check_env = self._check_env
         return client
 
@@ -331,9 +435,10 @@ class AsyncGuardedAnthropic(anthropic.AsyncAnthropic):
     refused: the async twin of :class:`GuardedAnthropic`.
 
     Its constructor needs the guarded async HTTP client (an AsyncAnthropicOnlyTransport). A
-    copy takes only the options in :data:`ALLOWED_COPY_OPTIONS`, and open_telemetry= only
-    with traces off. It refuses every other one, http_client=, profile=, config=,
-    credentials= and _extra_kwargs= among them.
+    credentials= provider must refresh through the guarded token client, a sync one as for
+    the sync client. A copy takes only the options in :data:`ALLOWED_COPY_OPTIONS`, and
+    open_telemetry= only with traces off. It refuses every other one, http_client=,
+    profile=, config=, credentials= and _extra_kwargs= among them.
     """
 
     _check_env: bool = True  # async_claude_client sets it from its check_env
@@ -345,14 +450,50 @@ class AsyncGuardedAnthropic(anthropic.AsyncAnthropic):
         super().__init__(**kwargs)
 
     def copy(self, **options: Any) -> Self:
-        _refuse_unlisted(options)  # first: before anything is built
+        checked = _refuse_unlisted(options)  # first: before anything is built
         if self._check_env:
             check_environment()
-        client = super().copy(**_copy_options(self, options))
+        client = _sdk_copy(super().copy, _copy_options(self, checked))
         client._check_env = self._check_env
         return client
 
     with_options = copy  # as in GuardedAnthropic
+
+
+def _kept(
+    built: list[httpx2.Client | httpx2.AsyncClient], build: Callable[[], httpx2.Client]
+) -> Callable[[], httpx2.Client]:
+    """`build`, adding the client it builds to `built`."""
+
+    def build_and_keep() -> httpx2.Client:
+        client = build()
+        built.append(client)
+        return client
+
+    return build_and_keep
+
+
+def _close(built: list[httpx2.Client | httpx2.AsyncClient]) -> None:
+    """Close the HTTP clients that a factory built before one of its steps failed.
+
+    None of them has sent anything. An async one is closed on an event loop of its own, in a
+    thread: this is sync code, and may run inside the caller's event loop. A client that
+    fails to close is left: the error to raise is the one that made the factory fail.
+    """
+    for http_client in built:
+        if isinstance(http_client, httpx2.Client):
+            with contextlib.suppress(Exception):
+                http_client.close()
+        else:
+            closer = threading.Thread(target=_aclose, args=(http_client,))
+            closer.start()
+            closer.join()
+
+
+def _aclose(http_client: httpx2.AsyncClient) -> None:
+    """Close `http_client` on an event loop of its own (see _close)."""
+    with contextlib.suppress(Exception):
+        asyncio.run(http_client.aclose())
 
 
 def _refuse_test_hooks_outside_tests(check_env: bool, *transports: object) -> None:
@@ -398,6 +539,8 @@ def claude_client(
     DRAINCHECK_LLM opt-in.
 
     A profile's token client is built only when the profile is used: with a key, it is not.
+    The credential is read before the client's HTTP client is built, and if a step fails,
+    the HTTP clients built so far are closed.
     The timeout is left at the SDK default (10 min, 5 s connect), which keeps the SDK's
     "use streaming for long requests" check. :func:`~draincheck.llm.retry.with_retries`
     gives each attempt its own timeout.
@@ -407,14 +550,23 @@ def claude_client(
         _require_opt_in()  # before the environment check and any credential read
     if check_env:
         check_environment()
-    client = GuardedAnthropic(
-        base_url=API_URL,  # explicit: beats ANTHROPIC_BASE_URL and a profile's base_url
-        http_client=anthropic_http_client(transport),
-        max_retries=0,  # with_retries retries, and starts none after the trial's deadline
-        open_telemetry=False,  # no spans; the ANTHROPIC_OPEN_TELEMETRY* variables are not read
-        _draincheck_guard=_BUILT_HERE,
-        **credential_kwargs(lambda: token_http_client(transport)),
-    )
+    built: list[httpx2.Client | httpx2.AsyncClient] = []  # closed if a later step fails
+    try:
+        # The credential first: if it fails, the client's HTTP client is never built.
+        credentials = credential_kwargs(_kept(built, lambda: token_http_client(transport)))
+        http_client = anthropic_http_client(transport)
+        built.append(http_client)
+        client = GuardedAnthropic(
+            base_url=API_URL,  # explicit: beats ANTHROPIC_BASE_URL and a profile's base_url
+            http_client=http_client,
+            max_retries=0,  # with_retries retries, and starts none after the trial's deadline
+            open_telemetry=False,  # no spans; the ANTHROPIC_OPEN_TELEMETRY* variables unread
+            _draincheck_guard=_BUILT_HERE,
+            **credentials,
+        )
+    except BaseException:
+        _close(built)
+        raise
     client._check_env = check_env
     return client
 
@@ -431,7 +583,8 @@ def async_claude_client(
     gets a guarded sync client of its own, built on `token_transport` when the profile is
     used. Unless both transports are given, a real one could be built, so DRAINCHECK_LLM=1
     is needed. An ``httpx2.MockTransport`` serves as both; any other transport is refused,
-    and ``check_env=False`` needs both.
+    and ``check_env=False`` needs both. As in :func:`claude_client`, the credential is read
+    first, and if a step fails, the HTTP clients built so far are closed.
 
     The client is an :class:`AsyncGuardedAnthropic`, an ``anthropic.AsyncAnthropic``. As
     with :func:`claude_client`, its copies run check_environment again (unless `check_env`
@@ -444,13 +597,21 @@ def async_claude_client(
         _require_opt_in()  # then the gate, as in claude_client
     if check_env:
         check_environment()
-    client = AsyncGuardedAnthropic(
-        base_url=API_URL,
-        http_client=async_anthropic_http_client(transport),
-        max_retries=0,
-        open_telemetry=False,
-        _draincheck_guard=_BUILT_HERE,
-        **credential_kwargs(lambda: token_http_client(token_transport)),
-    )
+    built: list[httpx2.Client | httpx2.AsyncClient] = []  # closed if a later step fails
+    try:
+        credentials = credential_kwargs(_kept(built, lambda: token_http_client(token_transport)))
+        http_client = async_anthropic_http_client(transport)
+        built.append(http_client)
+        client = AsyncGuardedAnthropic(
+            base_url=API_URL,
+            http_client=http_client,
+            max_retries=0,
+            open_telemetry=False,
+            _draincheck_guard=_BUILT_HERE,
+            **credentials,
+        )
+    except BaseException:
+        _close(built)
+        raise
     client._check_env = check_env
     return client

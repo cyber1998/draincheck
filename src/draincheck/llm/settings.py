@@ -47,15 +47,14 @@ class ClaudeSettings:
     def from_env(cls, environ: Mapping[str, str] = os.environ) -> ClaudeSettings:
         """Settings from the environment. An unset or empty variable keeps the default.
 
-        Raises ValueError naming the variable when a value is not usable.
+        Raises ValueError when a value is not usable. It names the variable and what it
+        takes, never the value: a key pasted into the wrong variable would be printed.
         """
         defaults = cls()
         model = environ.get("DRAINCHECK_LLM_MODEL", "").strip() or defaults.model
         effort = environ.get("DRAINCHECK_LLM_EFFORT", "").strip().lower() or defaults.effort
         if effort not in EFFORTS:
-            raise ValueError(
-                f"DRAINCHECK_LLM_EFFORT must be one of {', '.join(EFFORTS)}, got {effort!r}"
-            )
+            raise ValueError(f"DRAINCHECK_LLM_EFFORT must be one of {', '.join(EFFORTS)}")
         return cls(
             model=model,
             effort=effort,
@@ -97,14 +96,19 @@ class ClaudeSettings:
 
 
 def _positive(environ: Mapping[str, str], name: str, default: float) -> float:
-    """A finite number above zero from `environ[name]`, or `default` when it is unset."""
+    """A finite number above zero from `environ[name]`, or `default` when it is unset.
+
+    The error names the variable, never its value.
+    """
     text = environ.get(name, "").strip()
     if not text:
         return default
     try:
-        value = float(text)
+        value: float | None = float(text)
     except ValueError:
-        raise ValueError(f"{name} must be a number above 0, got {text!r}") from None
-    if not math.isfinite(value) or value <= 0:
-        raise ValueError(f"{name} must be a finite number above 0, got {text!r}")
+        # float()'s error quotes the text, so ours is raised after this block, where the
+        # error from float() is not its context.
+        value = None
+    if value is None or not math.isfinite(value) or value <= 0:
+        raise ValueError(f"{name} must be a finite number above 0")
     return value

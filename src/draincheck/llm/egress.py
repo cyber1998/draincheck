@@ -132,7 +132,10 @@ def _refuse_unless_mock(inner: object) -> None:
     """Refuse an injected transport that is not an ``httpx2.MockTransport`` (or a subclass).
 
     Injecting a transport skips the DRAINCHECK_LLM opt-in and the CI refusal, so it is for
-    tests only. A mock serves both sync and async clients.
+    tests only. A mock serves both sync and async clients. The check is on the type only, so
+    a mock whose handler forwards to a real transport passes it (the URL and Host check,
+    :func:`_refuse`, still runs first), and the test suite's network guard is the layer that
+    stops such a handler.
     """
     if not isinstance(inner, httpx2.MockTransport):
         raise UnsafeEnvironmentError(
@@ -159,6 +162,9 @@ def _refuse(request: httpx2.Request) -> None:
 
 class AnthropicOnlyTransport(httpx2.BaseTransport):
     """Sends a request only if it is for https://api.anthropic.com:443.
+
+    This transport is the boundary: every request and every redirect hop goes through it,
+    and the HTTP clients' ``follow_redirects=False`` is a second layer.
 
     `inner` is the transport that does the sending. By default it is a direct connection that
     ignores proxy and CA-bundle variables, which needs DRAINCHECK_LLM=1 (:class:`LLMNotEnabled`
