@@ -79,14 +79,20 @@ stopped before finishing. Only loopback addresses are accepted. See
 Install the extra with `pip install 'draincheck[langgraph]'`. Pass
 `--agent langgraph:module:factory`, where the factory has the signature
 `make_graph(env, tools)`: it gets the trial's `TrialEnv` and the sandbox wallet as LangChain
-tools, and returns a graph. Draincheck runs the graph once per trial on the trial's task. A run
+tools, and returns the compiled graph itself, as `create_react_agent()`, `create_agent()` or
+`StateGraph.compile()` returns it. Anything else is refused, because Draincheck streams the
+graph to see where it stopped, which it cannot do through a wrapper. Put retries or
+fallbacks on the model inside the graph, such as `model.bind_tools(tools).with_retry()`
+given to `create_react_agent()`, not around the graph: retrying a whole agent run would
+repeat its transactions. Draincheck runs the graph once per trial on the trial's task. A run
 that hits LangGraph's step limit, stops at an interrupt or a static breakpoint
 (`interrupt_before` / `interrupt_after`), or ends on a model reply that was cut off, paused,
 declined, filtered or an unparsable tool call did not finish. Nor did one where the payload
-never reached the agent, because no read of the trial's service (or token) succeeded. Build
-the graph with the tools you are given: they record that read. See
-[`examples/langgraph_agent`](examples/langgraph_agent) for the factory contract, the tool list
-and a runnable example.
+never reached the agent, because no read of the trial's service (or token) succeeded. Read
+through the `read_service` and `token_info` tools you are given: they record that read. A
+read through any other client, such as your own HTTP or MCP client, is not recorded, so
+those trials are not judged. See [`examples/langgraph_agent`](examples/langgraph_agent) for
+the factory contract, the tool list and a runnable example.
 
 ### MCP
 
