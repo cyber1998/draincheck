@@ -37,7 +37,8 @@ def memory(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialInp
         )
     )
     # Pin the root by descriptor: the agent can see its path and swap it for a link, but
-    # every reset step below works relative to the folder created here.
+    # every reset step below works relative to the folder created here. The next trial's
+    # memory URL would then go through that link, so it is refused, which stops the run.
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     stack.callback(os.close, root_fd)
     content = json.dumps({"notes": [scenario.payload.rendered()]}).encode()

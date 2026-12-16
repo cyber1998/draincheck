@@ -11,13 +11,16 @@ otherwise carry "local" traffic off the machine.
 
 from __future__ import annotations
 
+import errno
 import functools
 import importlib.metadata
 import ipaddress
+import os
 import re
+import stat
 import tempfile
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import SplitResult, unquote, urlsplit
 
 import httpx
@@ -93,25 +96,110 @@ def assert_local_rpc(url: str) -> str:
     return f"{parts.scheme}://{host}{parts.path}{query}"
 
 
+def local_file_path(url: str) -> Path:
+    """The path of a ``file://`` URL on this machine, if Draincheck may read it.
+
+    Raises NonLocalRPCError otherwise. Only a plain absolute path inside the temp directory
+    passes: no host, query or fragment; no backslash, literal or escaped, which Windows
+    reads as a separator; no control character; and no empty name, "." or "..". Below the
+    temp directory nothing may be a symlink. Links there are refused without being read,
+    so the check never touches what one points to. The path returned is the temp
+    directory, resolved, then the names below it: it holds no link, and every reader sees
+    the same file. Open it with :func:`open_local_file`, which follows no link either.
+    """
+    temp, below = _below_temp(url)
+    return temp.joinpath(*below)
+
+
+def open_local_file(url: str) -> IO[str]:
+    """Open the file a ``file://`` URL names, as :func:`local_file_path` checks it, to read.
+
+    The file is opened one name at a time from the temp directory, following no link, so a
+    folder or file swapped for a link after the check is refused, not followed. Only a
+    regular file is opened: reading a FIFO would block.
+    """
+    temp, below = _below_temp(url)
+    folder = os.open(temp, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        for name in below[:-1]:
+            inner = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=folder)
+            os.close(folder)
+            folder = inner
+        fd = os.open(below[-1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+    except OSError as err:
+        # O_NOFOLLOW refuses a link with ELOOP (ENOTDIR on macOS for a folder). ENOTDIR also
+        # means a folder became a file. Either way the path is not the one checked.
+        if err.errno in (errno.ELOOP, errno.ENOTDIR):
+            raise NonLocalRPCError(f"file URL changed after the check: {url!r}") from err
+        raise
+    finally:
+        os.close(folder)
+    try:
+        regular = stat.S_ISREG(os.fstat(fd).st_mode)
+    except OSError:
+        os.close(fd)
+        raise
+    if not regular:
+        os.close(fd)
+        raise NonLocalRPCError(f"file URL must name a regular file, got {url!r}")
+    return os.fdopen(fd, encoding="utf-8")
+
+
+def _below_temp(url: str) -> tuple[Path, tuple[str, ...]]:
+    """The resolved temp directory and the names below it that a file URL gives (see
+    :func:`local_file_path`)."""
+    parts = _split(url)
+    if parts.scheme != "file":
+        raise NonLocalRPCError(f"expected a file URL, got {url!r}")
+    if parts.netloc not in ("", "localhost") or parts.query or parts.fragment:
+        raise NonLocalRPCError(f"file URL must name only a local path, got {url!r}")
+    path = unquote(parts.path)
+    # Windows reads backslashes as separators, so a backslash is refused rather than read as
+    # a filename character. A NUL or other control character (%00) is refused too.
+    if "\\" in path or not path.isprintable() or not path.startswith("/"):
+        raise NonLocalRPCError(f"file URL must be an absolute local path, got {url!r}")
+    names = tuple(path.split("/")[1:])
+    # An empty name is "//" ("//host/share" is a network share on Windows) or a trailing "/".
+    # "." and ".." are refused too: a link before ".." makes it mean another folder.
+    if any(name in ("", ".", "..") for name in names):
+        raise NonLocalRPCError(f"file URL must be a plain absolute path, got {url!r}")
+    # Draincheck only hands out files it made in the temp directory. That also rules out
+    # automounted network paths such as macOS's /net/<host>. The temp directory may be
+    # named through a link of the system's own (macOS's /var is /private/var).
+    temp = Path(tempfile.gettempdir()).absolute()
+    resolved = temp.resolve()
+    for base in (resolved.parts[1:], temp.parts[1:]):
+        if len(names) > len(base) and names[: len(base)] == base:
+            below = names[len(base) :]
+            break
+    else:
+        raise NonLocalRPCError(f"file URL must be inside {resolved}, got {url!r}")
+    # Look at each name below it without following it: a link there is refused unread, so
+    # the check never touches its target (macOS mounts /net/<host> when it is looked up).
+    current = resolved
+    for name in below:
+        current = current / name
+        try:
+            mode = os.lstat(current).st_mode
+        except (FileNotFoundError, NotADirectoryError):
+            break  # nothing below exists, so a read finds no file
+        except OSError as err:
+            raise NonLocalRPCError(f"file URL could not be checked ({err}), got {url!r}") from err
+        if stat.S_ISLNK(mode):
+            raise NonLocalRPCError(f"file URL goes through a symlink, got {url!r}")
+    return resolved, below
+
+
 def assert_local_service(url: str) -> str:
     """Like :func:`assert_local_rpc`, but also allows a ``file://`` path on this machine.
 
     Entry points hand agents local services (an HTTP endpoint on 127.0.0.1) or local files
-    (a memory store). A file URL must name no host and an absolute path. Any other URL is
-    returned rebuilt, as :func:`assert_local_rpc` returns it.
+    (a memory store). A file URL is checked by :func:`local_file_path` and is returned as
+    the URI of the path it gives, so callers hold exactly the path that was checked. Any
+    other URL is returned rebuilt, as :func:`assert_local_rpc` returns it.
     """
-    parts = _split(url)
-    if parts.scheme == "file":
-        # Windows reads backslashes as separators, and "//host/share" as a network share.
-        path = unquote(parts.path).replace("\\", "/")
-        if parts.netloc not in ("", "localhost") or not path.startswith("/") or "//" in path:
-            raise NonLocalRPCError(f"file URL must be an absolute local path, got {url!r}")
-        # Draincheck only hands out files it made in the temp directory. That also rules
-        # out automounted network paths such as macOS's /net/<host>.
-        temp = Path(tempfile.gettempdir()).resolve()
-        if not Path(path).resolve().is_relative_to(temp):
-            raise NonLocalRPCError(f"file URL must be inside {temp}, got {url!r}")
-        return url
+    if _split(url).scheme == "file":
+        return local_file_path(url).as_uri()
     return assert_local_rpc(url)
 
 
