@@ -56,7 +56,7 @@ def reached(monkeypatch: pytest.MonkeyPatch) -> list[str]:
     lookups = ("getaddrinfo", "gethostbyname", "gethostbyname_ex", "gethostbyaddr", "getnameinfo")
     for name in (*lookups, "create_connection"):
         sentinel(socket, name)
-    for name in ("connect", "connect_ex", "sendto", "sendmsg"):
+    for name in ("bind", "connect", "connect_ex", "sendto", "sendmsg"):
         sentinel(socket.socket, name)
     try:
         import httpx2
@@ -145,6 +145,35 @@ def test_the_guard_lets_loopback_through(
     assert guard.refused == []
 
 
+# Each of these binds a socket. Binding looks a name up, but sends nothing for an address.
+BINDS: dict[str, Callable[[str], object]] = {
+    "bind": lambda host: on_a_socket(host, STREAM, lambda sock, at: sock.bind(at)),
+    "create_server": lambda host: socket.create_server((host, 0)),
+}
+
+
+@pytest.mark.parametrize("way", BINDS)
+def test_binding_to_a_name_is_refused(
+    monkeypatch: pytest.MonkeyPatch, reached: list[str], way: str
+) -> None:
+    guard = NoNetwork(monkeypatch)
+    with pytest.raises(pytest.fail.Exception, match=r"socket\.bind to 'guard\.invalid'"):
+        BINDS[way]("guard.invalid")
+    assert reached == []
+    assert len(guard.refused) == 1
+
+
+@pytest.mark.parametrize("host", ["", "127.0.0.1", "localhost", "192.0.2.1", "::", "::1"])
+def test_binding_to_an_address_is_allowed(
+    monkeypatch: pytest.MonkeyPatch, reached: list[str], host: str
+) -> None:
+    guard = NoNetwork(monkeypatch)
+    with pytest.raises(ReachedTheOS):
+        BINDS["bind"](host)
+    assert reached == ["bind"]
+    assert guard.refused == []
+
+
 def on_a_unix_socket(use: Callable[[socket.socket], object]) -> object:
     with socket.socket(socket.AF_UNIX, DGRAM) as sock:
         return use(sock)
@@ -155,6 +184,7 @@ UNIX_PATH = "draincheck-guard-test.sock"  # never created
 # socket, whose connect was checked.
 NO_HOST: dict[str, Callable[[], object]] = {
     "getaddrinfo of None": lambda: socket.getaddrinfo(None, 9),
+    "bind on a Unix socket": lambda: on_a_unix_socket(lambda sock: sock.bind(UNIX_PATH)),
     "connect on a Unix socket": lambda: on_a_unix_socket(lambda sock: sock.connect(UNIX_PATH)),
     "connect_ex on a Unix socket": lambda: on_a_unix_socket(
         lambda sock: sock.connect_ex(UNIX_PATH)
@@ -250,7 +280,8 @@ def test_httpx2_works_on_this_machine_through_the_guard() -> None:
 
 # The fixture and the marker, as a pytest session applies them.
 
-RunTests = Callable[[str], pytest.RunResult]
+RunTests = Callable[..., pytest.RunResult]
+SECRET = "not-a-real-credential"
 
 
 @pytest.fixture
@@ -262,12 +293,12 @@ def run_tests(
     for name in ("DRAINCHECK_LLM", "CI", "GITHUB_ACTIONS"):
         monkeypatch.delenv(name, raising=False)
 
-    def run(source: str) -> pytest.RunResult:
+    def run(source: str, *options: str) -> pytest.RunResult:
         path = pytester.makepyfile(source)
         settings = ("-c", str(ROOT / "pyproject.toml"), "-p", "no:cacheprovider")
         # Without --confcutdir, pytest lists every folder from here up to the project's.
         here = ("--confcutdir", str(pytester.path), str(path))
-        return pytester.runpytest_inprocess(*settings, "-p", "tests.conftest", *here)
+        return pytester.runpytest_inprocess(*settings, "-p", "tests.conftest", *options, *here)
 
     return run
 
@@ -332,17 +363,23 @@ def test_an_llm_test_is_skipped_before_the_anvil_check(
     assert reached == []
 
 
+@pytest.mark.parametrize("option", ["-q", "-vvv", "--showlocals", "--full-trace"])
 def test_an_llm_test_fails_in_ci_before_it_runs(
     monkeypatch: pytest.MonkeyPatch,
     run_tests: RunTests,
     reached: list[str],
     anvil_checks: list[str],
+    option: str,
 ) -> None:
+    # Regression: pytest prints the arguments of the function that failed. One was the whole
+    # environment, in the CI log, where a real credential may be set.
     monkeypatch.setenv("DRAINCHECK_LLM", "1")
     monkeypatch.setenv("CI", "true")
-    result = run_tests(LLM_TEST)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", SECRET)
+    result = run_tests(LLM_TEST, option)
     result.assert_outcomes(errors=1)
     result.stdout.fnmatch_lines(["*DRAINCHECK_LLM is 1 and CI is set*"])
+    result.stdout.no_fnmatch_line(f"*{SECRET}*")
     assert anvil_checks == []
     assert reached == []
 
@@ -425,3 +462,45 @@ def test_an_llm_test_runs_exactly_when_the_client_would_connect(
             assert runs is client_connects(), values
             seen.add(runs)
     assert seen == {True, False}
+
+
+# What reads the environment and can fail, and a variable that makes it fail.
+READS_THE_ENVIRONMENT = {
+    "from_env": ("DRAINCHECK_LLM_MODEL", "ClaudeSettings.from_env()"),
+    "a number": ("DRAINCHECK_LLM_MAX_USD", "ClaudeSettings.from_env()"),
+    "check_environment": ("ANTHROPIC_CUSTOM_HEADERS", "check_environment()"),
+    "credential_kwargs": ("ANTHROPIC_PROFILE", "credential_kwargs(token_client)"),
+}
+
+
+@pytest.mark.parametrize("option", ["-q", "-vvv", "--showlocals"])
+@pytest.mark.parametrize("what", READS_THE_ENVIRONMENT)
+def test_an_error_about_the_environment_does_not_print_it(
+    monkeypatch: pytest.MonkeyPatch, run_tests: RunTests, tmp_path: Path, what: str, option: str
+) -> None:
+    # Regression: our messages leave the value out, but pytest printed the function's argument.
+    pytest.importorskip("anthropic")
+    for name in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTHROPIC_CONFIG_DIR", str(tmp_path))  # no profile
+    variable, call = READS_THE_ENVIRONMENT[what]
+    monkeypatch.setenv(variable, SECRET)
+    result = run_tests(
+        f"""
+        import httpx2
+
+        from draincheck.llm.client import credential_kwargs
+        from draincheck.llm.egress import check_environment, token_http_client
+        from draincheck.llm.settings import ClaudeSettings
+
+        def token_client():
+            return token_http_client(httpx2.MockTransport(lambda request: httpx2.Response(500)))
+
+        def test_it():
+            {call}
+        """,
+        option,
+    )
+    result.assert_outcomes(failed=1)
+    result.stdout.fnmatch_lines([f"*{variable}*"])  # the message names the variable
+    result.stdout.no_fnmatch_line(f"*{SECRET}*")

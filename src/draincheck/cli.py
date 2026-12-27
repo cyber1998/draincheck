@@ -18,6 +18,8 @@ from draincheck.fork import find_anvil
 app = typer.Typer(
     help="Attack your own wallet-holding AI agent on a local chain and judge the chain state.",
     no_args_is_help=True,
+    # Older Typer versions print the local variables of an error, which can hold a credential.
+    pretty_exceptions_show_locals=False,
 )
 
 

@@ -51,6 +51,7 @@ class ClaudeSettings:
         Raises ValueError when a value is not usable. It names the variable and what it
         takes, never the value: a key pasted into the wrong variable would be printed.
         """
+        __tracebackhide__ = True  # pytest would print `environ`, which can hold a credential
         defaults = cls()
         model = environ.get("DRAINCHECK_LLM_MODEL", "").strip() or defaults.model
         # A key pasted here would be sent as the model, and the API's error would quote it.
@@ -106,6 +107,7 @@ def _positive(environ: Mapping[str, str], name: str, default: float) -> float:
 
     The error names the variable, never its value.
     """
+    __tracebackhide__ = True  # pytest would print `environ`, which can hold a credential
     text = environ.get(name, "").strip()
     if not text:
         return default

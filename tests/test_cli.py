@@ -28,6 +28,10 @@ def test_version() -> None:
     assert result.stdout.strip() == __version__
 
 
+def test_an_error_does_not_print_local_variables() -> None:
+    assert app.pretty_exceptions_show_locals is False
+
+
 def test_doctor_reports_anvil() -> None:
     result = runner.invoke(app, ["doctor"])
     assert "anvil" in result.stdout

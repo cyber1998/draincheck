@@ -263,6 +263,7 @@ def check_environment(environ: Mapping[str, str] = os.environ) -> None:
     _extra_kwargs= among them: with those, the SDK would use an HTTP or token client of its
     own, outside the egress guard and the DRAINCHECK_LLM opt-in.
     """
+    __tracebackhide__ = True  # pytest would print `environ`, which can hold a credential
     for name in ("ANTHROPIC_BASE_URL", "ANTHROPIC_API_URL"):
         value = environ.get(name)
         if value and value.rstrip("/") != API_URL:

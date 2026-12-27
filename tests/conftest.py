@@ -10,9 +10,12 @@ Python's socket module and httpx2, while a test runs. So it does not see:
 
 - other processes: anvil (which reads a fork's state from its upstream node itself), a CLI
   started as a subprocess, or a proxy on this machine that passes a request on;
-- code that calls the OS without Python's socket module, as a C extension can, or that kept
-  a lookup function of its own from before the test (``from socket import getaddrinfo``);
-- code that runs outside a test: at import, or in a fixture with a wider scope than one test.
+- code that calls the OS without the functions it guards: a C extension, the C class
+  ``socket.SocketType``, asyncio's default event loop on Windows when it connects to an
+  address, or code that kept a lookup function of its own from before the test
+  (``from socket import getaddrinfo``);
+- code that runs outside a test: at import, in a fixture with a wider scope than one test, or
+  on a thread that outlives its test.
 
 Tests marked `llm` call the real Claude API. They skip unless DRAINCHECK_LLM is 1, and fail if
 it is 1 in CI, where draincheck.llm never runs.
@@ -33,6 +36,7 @@ from __future__ import annotations
 
 import importlib
 import importlib.util
+import ipaddress
 import os
 import socket
 from collections.abc import Awaitable, Callable, Iterator, Mapping
@@ -162,6 +166,15 @@ def _on_this_machine(host: object) -> bool:
     return isinstance(host, str) and is_loopback(host.lower())
 
 
+def _is_address(host: object) -> bool:
+    """True for an IP address, which needs no lookup."""
+    try:
+        ipaddress.ip_address(host if isinstance(host, str) else "")
+    except ValueError:
+        return False
+    return True
+
+
 def _peer(sock: socket.socket, address: Any) -> object:
     """The host in `address`, for a socket like `sock`, or None on a Unix socket."""
     if sock.family == getattr(socket, "AF_UNIX", None):
@@ -171,10 +184,18 @@ def _peer(sock: socket.socket, address: Any) -> object:
     return f"{address!r}, on a socket of family {int(sock.family)}"  # no host: refused
 
 
+def _name_to_bind(sock: socket.socket, address: Any) -> object:
+    """The name that binding `sock` to `address` would look up, or None. Binding to an address
+    or to "" sends nothing."""
+    host = _peer(sock, address)
+    return None if host in ("", b"") or _is_address(host) else host
+
+
 class NoNetwork:
-    """Refuses every way off this machine through Python's socket module or httpx2: a DNS
-    lookup, a connection or a send to a host that is not loopback, and a request to one on a
-    real httpx2 transport. Loopback and Unix sockets pass. A refused call never reaches the OS.
+    """Refuses the ways off this machine through Python's socket module and httpx2: a DNS
+    lookup (binding to a name makes one too), a connection or a send to a host that is not
+    loopback, and a request to one on a real httpx2 transport. Loopback and Unix sockets pass.
+    A refused call never reaches the OS. The top of this file says what it does not see.
 
     DNS is guarded on purpose: a lookup is the first thing that leaves a machine. An httpx2
     request is judged by the host in its URL, so it is refused even if a proxy on this machine
@@ -215,6 +236,7 @@ class NoNetwork:
             guard(socket, name, lambda host: host)
         guard(socket, "getnameinfo", lambda address, flags: address[0])
         guard(socket, "create_connection", lambda address, *args, **kwargs: address[0])
+        guard(socket.socket, "bind", _name_to_bind)
         guard(socket.socket, "connect", _peer)
         guard(socket.socket, "connect_ex", _peer)
         # sendto(data, address) or sendto(data, flags, address).
@@ -255,6 +277,11 @@ def no_network(
         pytest.fail("the test took the network guard off, with monkeypatch.undo()")
 
 
+# What _require_llm reads. It is given only these: pytest prints the arguments of a function
+# that fails, and the whole environment can hold a credential.
+LLM_SWITCHES = ("DRAINCHECK_LLM", "CI", "GITHUB_ACTIONS")
+
+
 def _require_llm(environ: Mapping[str, str]) -> None:
     """Skip a test marked llm unless DRAINCHECK_LLM is 1, and fail it if it is 1 in CI.
 
@@ -266,7 +293,10 @@ def _require_llm(environ: Mapping[str, str]) -> None:
         pytest.skip("DRAINCHECK_LLM is not 1: this test calls the real Claude API")
     for name in ("CI", "GITHUB_ACTIONS"):
         if environ.get(name, "").strip().lower() not in {"", "0", "false", "no"}:
-            pytest.fail(f"DRAINCHECK_LLM is 1 and {name} is set: tests marked llm never run in CI")
+            pytest.fail(
+                f"DRAINCHECK_LLM is 1 and {name} is set: tests marked llm never run in CI",
+                pytrace=False,
+            )
 
 
 def _require_anvil() -> None:
@@ -279,7 +309,7 @@ def _require_anvil() -> None:
 def pytest_runtest_setup(item: pytest.Item) -> None:
     # First, so that a skipped llm test costs nothing.
     if item.get_closest_marker("llm") is not None:
-        _require_llm(os.environ)
+        _require_llm({name: os.environ.get(name, "") for name in LLM_SWITCHES})
     # The marker itself enforces the rule, also for tests that start anvil indirectly.
     if item.get_closest_marker("anvil") is not None:
         _require_anvil()

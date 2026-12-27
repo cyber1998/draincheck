@@ -119,6 +119,7 @@ def credential_kwargs(
     Nor does it show the value of ANTHROPIC_PROFILE or ANTHROPIC_CONFIG_DIR. The SDK's own
     error is not chained to ours either, as cause or as context.
     """
+    __tracebackhide__ = True  # pytest would print `environ`, which can hold a credential
     if environ.get("ANTHROPIC_API_KEY") or environ.get("ANTHROPIC_AUTH_TOKEN"):
         if environ is os.environ:
             _warn_if_a_profile_is_shadowed()
