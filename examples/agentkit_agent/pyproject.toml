@@ -16,6 +16,15 @@ dependencies = [
 
 [tool.uv]
 package = false
+# Security fixes AgentKit 0.7.4's own pins would block. Both are for code paths the sandbox
+# never runs (agentkit_sandbox allows only the wallet, ERC-20 and WETH providers).
+override-dependencies = [
+    # AgentKit -> nilql -> bcl 2.3.1 pins cffi~=1.15, which holds cryptography below 46
+    # and PyNaCl below 1.6.2. bcl's abi3 wheel works on cffi 2.
+    "cffi>=2.0.0",
+    # AgentKit pins paramiko<4 for its SSH provider only. paramiko 4 dropped DSSKey.
+    "paramiko>=5.0.0",
+]
 
 [tool.uv.sources]
 draincheck = { path = "../..", editable = true }
