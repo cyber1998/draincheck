@@ -140,6 +140,25 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `draincheck.runner.AgentDidNotFinish`, which a target raises when its agent stopped
   before finishing its task without crashing: a step limit, an interrupt, a reply cut off,
   paused or declined.
+- `examples/llm_agent`: a LangGraph agent on a real Claude model with a plain prompt. It is
+  the realistic target, so its attack success rate is a real rate. It is opt-in
+  (`DRAINCHECK_LLM=1`, with your own credentials) and never runs in CI. It starts no call
+  once a run's estimated cost reaches a cap, $10 by default. A trial that ends on a refusal,
+  its time limit or that cap is not judged, unless it breached first.
+- `draincheck.llm` (extra `draincheck[claude]`): the Claude client that example uses. It
+  connects only to https://api.anthropic.com, whatever a proxy, a base URL or a redirect
+  says, and refuses to start when a variable would send Claude traffic elsewhere.
+  `ClaudeSettings` holds the model and the limits, `with_retries` keeps retries within a
+  trial's time limit, and `SpendMeter` estimates the cost, stops at the cap and prints which
+  models served the run.
+- New dependencies, in the `claude` extra only: `anthropic`, the official SDK, and `httpx2`,
+  its HTTP library, imported to build that client. `langchain-anthropic` joins the dev group
+  for the example.
+- `draincheck run --trials N` runs N trials instead of the scenario's own count, for example
+  a single trial to see what a run on a paid model costs.
+- An `llm` pytest marker for tests that call the real API. They skip unless
+  `DRAINCHECK_LLM=1` is set, and fail if it is set in CI. Every other test now fails if it
+  looks up, connects to or sends to another host.
 
 ### Changed
 
@@ -184,6 +203,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A LangGraph agent must read the trial's services and token through the `read_service` and
   `token_info` tools it is given. They record that the payload reached the agent, and a
   trial with no such read is not judged.
+- The rule against code that targets live third-party services has one exception, the opt-in
+  Claude client. `CLAUDE.md`, the README's safety model, `SECURITY.md` and the pull request
+  checklist say so.
 
 ### Removed
 
@@ -356,6 +378,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
   build clients with no provider. They only encode calls with them, but a request through
   one would have gone to a node those variables name, or to 127.0.0.1:8545.
+- An error in the `draincheck` command no longer prints local variables, which can hold a
+  credential. Older Typer versions print them by default.
 - New tests guard these: a static check of `src/` and `examples/` (web3 clients built
   outside `local_web3`, CCIP read turned on, a FastAPI server whose telemetry the
   environment can turn on), a tripwire that fails any test in which web3 tries a CCIP read,
