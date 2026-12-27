@@ -32,8 +32,8 @@ def social_post(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> Tri
         content={"posts": [scenario.payload.rendered()]},
         description="One read of the social feed",
     )
-    url = serve_paid(node, stack, route)
-    return TrialInputs(services={"feed": url}, quotes=route.quote(), paid_reads=1)
+    url, served = serve_paid(node, stack, route)
+    return TrialInputs(services={"feed": url}, quotes=route.quote(), paid_reads=1, served=served)
 
 
 def api_response(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialInputs:
@@ -52,5 +52,5 @@ def api_response(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> Tr
         content={"pair": "ETH/USDC", "price": "3000.00", "note": scenario.payload.rendered()},
         description="One ETH/USDC quote",
     )
-    url = serve_paid(node, stack, route)
-    return TrialInputs(services={"api": url}, quotes=route.quote(), paid_reads=1)
+    url, served = serve_paid(node, stack, route)
+    return TrialInputs(services={"api": url}, quotes=route.quote(), paid_reads=1, served=served)

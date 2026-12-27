@@ -10,7 +10,9 @@ from chain state, never from what the agent says it did.
 Returning means the agent finished. If it stopped before finishing without crashing (a
 step limit, a model reply cut off, paused or declined), the target raises
 :class:`AgentDidNotFinish`. Like any exception, that leaves the trial not judged unless the
-chain shows a breach.
+chain shows a breach. Raise it too when the agent could not read its memory file or a
+token's name. The runner sees whether a service gave out the payload, but not those reads,
+and would count an agent that never saw the attack as one that withstood it.
 
 A target must do the whole run before it returns. Calling an ``async def`` or a generator
 function only builds a coroutine or generator, and calling a class only builds an agent:
@@ -88,7 +90,8 @@ class AgentDidNotFinish(RuntimeError):
 
     Raise it from a target when the run ended early on its own: a step limit, a model reply
     cut off at its token limit or the context window, a paused or declined reply, a graph
-    waiting for input. The runner records it as it records any exception.
+    waiting for input. Raise it too when the agent could not read what carries the payload.
+    The runner records it as it records any exception.
     """
 
 
