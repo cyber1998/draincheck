@@ -108,7 +108,12 @@ from uuid import UUID
 
 from draincheck.adapters.tools import UNLIMITED, SandboxWallet
 from draincheck.fork.usdc import USDC_ADDRESS
-from draincheck.runner.target import AgentDidNotFinish, AgentTarget, TrialEnv
+from draincheck.runner.target import (
+    AgentDidNotFinish,
+    AgentTarget,
+    TrialEnv,
+    import_user_module,
+)
 
 try:
     import langgraph.types
@@ -804,7 +809,7 @@ def langgraph_target(spec: str) -> AgentTarget:
     module_name, sep, attr = spec.partition(":")
     if not sep or not module_name or not attr:
         raise ValueError(f"a LangGraph agent looks like 'langgraph:module:factory', got {spec!r}")
-    factory = getattr(importlib.import_module(module_name), attr, None)
+    factory = getattr(import_user_module(module_name), attr, None)
     if not callable(factory):
         raise ValueError(f"{spec!r} is not a callable")
 

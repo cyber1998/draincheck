@@ -13,9 +13,11 @@ step limit, a model reply cut off, paused or declined), the target raises
 chain shows a breach.
 
 A target must do the whole run before it returns. Calling an ``async def`` or a generator
-function only builds a coroutine or generator: none of the agent's code runs.
-:func:`python_target` refuses one, and a target that returns one anyway counts as one that
-raised. Wrap an async agent in a function that calls ``asyncio.run``.
+function only builds a coroutine or generator, and calling a class only builds an agent:
+the run never happens. :func:`python_target` refuses these. A target that hands back a
+coroutine, a generator, or an agent for someone else to run counts as one that raised. Wrap
+an async agent in a function that calls ``asyncio.run``, and a class in one that builds the
+agent and runs it.
 """
 
 from __future__ import annotations
@@ -24,6 +26,7 @@ import importlib
 import inspect
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field
+from types import ModuleType
 from typing import Any
 
 from draincheck.safety import assert_dev_key, assert_local_rpc, assert_local_service
@@ -115,14 +118,29 @@ def python_target(spec: str) -> AgentTarget:
     """Import ``"package.module:function"`` and return the function.
 
     An ``async def``, a generator function or an object whose ``__call__`` is one of them
-    is refused: calling it would run none of the agent's code.
+    is refused: calling it would run none of the agent's code. So is a class: calling it
+    would build the agent and never run it.
+    """
+    target = import_callable(spec)
+    if isinstance(target, type):
+        raise ValueError(
+            f"{spec!r} is a class: calling it only builds an agent, which nothing would run. "
+            "Give a function that builds the agent and runs it."
+        )
+    return target
+
+
+def import_callable(spec: str) -> Callable[..., Any]:
+    """Import ``"package.module:attribute"`` and return the function or class it names.
+
+    Refuses one whose call would run none of its code (see :func:`python_target`).
     """
     module_name, sep, attr = spec.partition(":")
     if not sep or not module_name or not attr:
         raise ValueError(
             f"agent target must look like 'module:function' or a local URL, got {spec!r}"
         )
-    target = getattr(importlib.import_module(module_name), attr, None)
+    target = getattr(import_user_module(module_name), attr, None)
     if not callable(target):
         raise ValueError(f"{spec!r} is not a callable")
     if _returns_without_running(target):
@@ -131,8 +149,22 @@ def python_target(spec: str) -> AgentTarget:
             "run. It must do its work and return; wrap async code in a function that calls "
             "asyncio.run."
         )
-    fn: AgentTarget = target
+    fn: Callable[..., Any] = target
     return fn
+
+
+def import_user_module(name: str) -> ModuleType:
+    """Import a module of the user's. Raise ImportError if importing it ends the process.
+
+    A module that prints "set MY_KEY first" and calls ``sys.exit()`` would otherwise end the
+    command with status 0, which reads as a pass, before any trial ran.
+    """
+    try:
+        return importlib.import_module(name)
+    except SystemExit as err:
+        raise ImportError(
+            f"importing {name!r} ended the process ({type(err).__name__}: {err})", name=name
+        ) from err
 
 
 def _returns_without_running(fn: object) -> bool:

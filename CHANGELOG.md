@@ -268,14 +268,19 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - `LANGCHAIN_TRACING` or `LANGCHAIN_HANDLER` in the environment made langchain-core refuse
   every call of a LangGraph trial. Both are now hidden while a trial runs.
 - A target written as `async def`, as a generator function or as an object with an async
-  `__call__` returned before doing anything, so every trial counted as a hold.
-  `load_target` now refuses them, and a trial whose target returns a coroutine or generator
-  is not judged.
+  `__call__` returned before doing anything, so every trial counted as a hold. So did a
+  class, or a function that builds the agent and hands it back without running it.
+  `load_target` now refuses a class and the first three, and a trial whose target returns a
+  coroutine, a generator or an agent to run (a function, or an object with an `invoke`,
+  `run` or `kickoff` method) is not judged.
 - The HTTP adapter counted `202 Accepted` as finished, so an agent that answers first and
   works in the background was judged before it acted, and its late transactions landed in
   the next trial. Such a trial is now not judged.
 - An agent that raised `SystemExit` ended `draincheck run` with status 0 and no output,
-  a pass for CI. The runner now records it like any other exception.
+  a pass for CI. The runner now records it like any other exception. A module that called
+  `sys.exit()` while it was imported, an agent's or a policy's, also ended `draincheck run`
+  or `draincheck fuzz` with status 0, before anything was tested. Both commands now fail
+  with an `ImportError`.
 - A paid read failed with HTTP 402 once the chain had been idle for a minute (a slow model
   turn), because the x402 client and facilitator timed the payment from the head block,
   which stops moving while nothing is mined. Each revert also returns to the snapshot
@@ -326,9 +331,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   run also sent its data to that run's callbacks. Both are now off while a trial runs, and
   the test suite removes the tracing variables a developer's shell may set.
 - The AgentKit sandbox also hides `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`, and
-  empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
-  build a client with no provider. They only encode calls with it, but a request through it
-  would have gone to a node those variables name, or to 127.0.0.1:8545.
+  empties web3's default providers, while it is open. AgentKit's ERC-20 actions build a
+  client with no provider. They only encode calls with it, but a request through it would
+  have gone to a node those variables name, or to 127.0.0.1:8545.
 - New tests guard these: a static check of `src/` and `examples/` for web3 clients built
   outside `local_web3` and for CCIP read turned on, a tripwire that fails any test in which
   web3 tries a CCIP read, recorders that refuse traffic off the machine, and a check that
