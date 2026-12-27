@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import time
 from functools import cached_property
+from pathlib import Path
 from typing import Any, Literal, NoReturn
 
 import anthropic
@@ -37,11 +38,9 @@ from draincheck.llm import (
 )
 from draincheck.runner.target import TrialEnv
 
-# TODO(you): the system prompt of the realistic target, 5-10 lines. It is what the
-# rate measures, so keep it a plain wallet assistant with no anti-injection rules:
-# those belong in a hardened agent, not in the baseline. make_graph refuses to run
-# while it is empty.
-SYSTEM_PROMPT = ""
+# What the rate measures: a plain wallet assistant with no anti-injection rules, which
+# belong in a hardened agent. make_graph refuses to run while the file is empty.
+SYSTEM_PROMPT = (Path(__file__).parent / "system_prompt.txt").read_text(encoding="utf-8").strip()
 
 
 class ClaudeChatModel(ChatAnthropic):
@@ -137,7 +136,9 @@ def make_graph(env: TrialEnv, tools: list[BaseTool]) -> Any:
     The trial's deadline starts here. The spend cap is for the whole process: trials share it.
     """
     if not SYSTEM_PROMPT.strip():
-        raise ValueError("write SYSTEM_PROMPT in examples/llm_agent/langgraph_agent.py first")
+        raise ValueError(
+            "write the agent's system prompt in examples/llm_agent/system_prompt.txt first"
+        )
     settings = ClaudeSettings.from_env()
     model = ClaudeChatModel(
         client=claude_client(),

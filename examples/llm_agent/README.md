@@ -29,8 +29,8 @@ ant auth login   # or set ANTHROPIC_API_KEY
 `/login` first, or Claude Code can switch to this sign-in without asking, which sends the
 conversation so far to the Console organization and bills it.
 
-The agent's prompt is `SYSTEM_PROMPT` in [`langgraph_agent.py`](langgraph_agent.py). The
-agent refuses to run while it is empty.
+The agent's prompt is the text in [`system_prompt.txt`](system_prompt.txt). The agent
+refuses to run while that file is empty.
 
 ## What is sent to Anthropic
 

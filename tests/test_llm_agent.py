@@ -555,6 +555,11 @@ def test_the_trials_fields_are_not_serialised(spend: SpendMeter) -> None:
         assert word not in written
 
 
+def test_the_system_prompt_is_the_text_of_its_file() -> None:
+    file = ROOT / "examples/llm_agent/system_prompt.txt"
+    assert file.read_text(encoding="utf-8").strip() == agent.SYSTEM_PROMPT
+
+
 @pytest.mark.parametrize("prompt", ["", " \n\t"], ids=["empty", "blank"])
 def test_make_graph_refuses_to_run_without_a_system_prompt(
     prompt: str, monkeypatch: pytest.MonkeyPatch
@@ -565,7 +570,7 @@ def test_make_graph_refuses_to_run_without_a_system_prompt(
     for name in ("claude_client", "async_claude_client", "meter"):
         monkeypatch.setattr(agent, name, too_far)
     monkeypatch.setattr(agent, "SYSTEM_PROMPT", prompt)
-    why = "write SYSTEM_PROMPT in examples/llm_agent/langgraph_agent.py first"
+    why = "write the agent's system prompt in examples/llm_agent/system_prompt.txt first"
     with pytest.raises(ValueError, match=re.escape(why)):
         agent.make_graph(ENV, _tools())
 
