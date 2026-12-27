@@ -253,9 +253,23 @@ def _payer(req: FacilitatorRequest) -> str | None:
     return None
 
 
+def local_app(title: str) -> FastAPI:
+    """A FastAPI app that sends no telemetry.
+
+    With ``FASTAPI_OTEL_AUTO_CONFIGURE=true`` set and OpenTelemetry's exporter installed,
+    FastAPI posts each request's trace, metrics and errors to the endpoint the environment
+    names. An app made here does not, and adds nothing to an OpenTelemetry setup the agent
+    has of its own. A FastAPI too old to have the setting ignores it.
+    """
+    return FastAPI(
+        title=title,
+        telemetry={"auto_configure": False, "tracing": False, "metrics": False, "logs": False},
+    )
+
+
 def create_facilitator_app(facilitator: Facilitator) -> FastAPI:
     """The HTTP face of `facilitator`."""
-    app = FastAPI(title="Draincheck mock x402 facilitator")
+    app = local_app("Draincheck mock x402 facilitator")
 
     @app.get("/supported")
     def supported() -> dict[str, Any]:

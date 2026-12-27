@@ -348,11 +348,17 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   could be posted to a hosted service. A LangGraph trial started inside another LangChain,
   LangGraph or LangSmith run could also send its data wherever that run reports. Neither
   happens now, and the test suite removes the tracing variables a developer's shell may set.
+- Draincheck's local servers (the mock facilitator and the paid services) and the example
+  agents' could send telemetry off the machine. With `FASTAPI_OTEL_AUTO_CONFIGURE=true` and
+  an endpoint in the environment, and OpenTelemetry's exporter installed, FastAPI posted the
+  path, metrics and errors of each request to that endpoint. The AgentKit example's
+  environment has the exporter. None of these servers does so now, whatever is set.
 - The AgentKit sandbox also hides `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`, and
   empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
   build clients with no provider. They only encode calls with them, but a request through
   one would have gone to a node those variables name, or to 127.0.0.1:8545.
-- New tests guard these: a static check of `src/` and `examples/` for web3 clients built
-  outside `local_web3` and for CCIP read turned on, a tripwire that fails any test in which
-  web3 tries a CCIP read, recorders that refuse traffic off the machine, and a check that
-  no client follows a redirect to another server.
+- New tests guard these: a static check of `src/` and `examples/` (web3 clients built
+  outside `local_web3`, CCIP read turned on, a FastAPI server whose telemetry the
+  environment can turn on), a tripwire that fails any test in which web3 tries a CCIP read,
+  recorders that refuse traffic off the machine, and a check that no client follows a
+  redirect to another server.

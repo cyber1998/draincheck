@@ -17,7 +17,7 @@ from typing import Any
 from fastapi import FastAPI, Request
 from fastapi.responses import JSONResponse
 
-from draincheck.facilitator.server import NETWORK
+from draincheck.facilitator.server import NETWORK, local_app
 from draincheck.facilitator.types import (
     PAYMENT_REQUIRED_HEADER,
     PAYMENT_RESPONSE_HEADER,
@@ -82,7 +82,7 @@ def create_paid_service(
     base = assert_local_rpc(facilitator_url.rstrip("/"))
     log = log if log is not None else ServiceLog()
     lock = threading.Lock()
-    app = FastAPI(title="Draincheck fake paid service")
+    app = local_app("Draincheck fake paid service")
 
     def payment_required(route: PaidRoute, request: Request, error: str) -> JSONResponse:
         body = PaymentRequired(

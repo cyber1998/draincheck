@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""No source file builds its own web3 client or turns CCIP read back on.
+"""No source file builds its own web3 client, turns CCIP read back on, or makes a server
+that exports telemetry.
 
 Every web3 client must come from ``draincheck.safety.local_web3``, which ignores proxies
 and turns CCIP read off. Another client would honour proxy settings, and with CCIP read on
@@ -22,7 +23,9 @@ do not count. It fails on:
   False, or ``*args`` or ``**kwargs`` that could hold it;
 - a write to a mapping key named ``ccip_read_enabled`` other than ``= False``;
 - a write to an attribute or mapping key named ``global_ccip_read_enabled`` (also by
-  ``setattr`` or ``delattr``), other than ``= False`` in safety.py.
+  ``setattr`` or ``delattr``), other than ``= False`` in safety.py;
+- a call to ``FastAPI`` without ``telemetry={"auto_configure": False}``: two environment
+  variables could then make it post every request's trace to another host.
 
 Not caught. This is a lint, not a boundary: under test, the traffic recorder and the CCIP
 tripwire are the guard.
@@ -159,6 +162,17 @@ def _may_get_the_flag_unnamed(call: ast.Call) -> bool:
     )
 
 
+def _may_export_telemetry(call: ast.Call) -> bool:
+    """True unless a ``FastAPI()`` call turns the export off in a dict written out in full."""
+    settings = _argument(call, len(call.args), "telemetry")
+    if not isinstance(settings, ast.Dict) or None in settings.keys:
+        return True
+    return not any(
+        isinstance(key, ast.Constant) and key.value == "auto_configure" and _is_false(value)
+        for key, value in zip(settings.keys, settings.values, strict=True)
+    )
+
+
 def _bound(value: ast.expr) -> Iterator[str]:
     """The names an assigned value binds as they are: ``Web3`` in ``W = Web3`` and in
     ``kinds = [web3.Web3]``, but not in ``w3 = Web3(p)`` or ``f = Web3.keccak``."""
@@ -219,6 +233,8 @@ def egress_problems(source: str, path: str) -> list[str]:
             for keyword in node.keywords:
                 if keyword.arg in FLAGS and not _is_false(keyword.value):
                     found.append((node.lineno, f"{keyword.arg} is not False"))
+            if name == "FastAPI" and _may_export_telemetry(node):
+                found.append((node.lineno, "makes a FastAPI app that may export telemetry"))
             if _may_get_the_flag_unnamed(node):
                 found.append((node.lineno, f"{name}() may get {FLAG} by position or splat"))
             if name in ("import_module", "__import__") and any(
@@ -271,7 +287,7 @@ def _sources() -> dict[str, Path]:
     }
 
 
-def test_no_source_builds_a_client_or_turns_ccip_read_on() -> None:
+def test_no_source_breaks_a_rule() -> None:
     sources = _sources()
     # The scan reaches the client's one home and the AgentKit example.
     assert SAFETY in sources
@@ -381,6 +397,17 @@ w3 = Web3(provider)
         pytest.param("import_module('.auto', 'web3')", OTHER, id="import_module-relative"),
         pytest.param("__import__('web3.auto')", OTHER, id="__import__"),
         pytest.param("__import__('web3', fromlist=['auto'])", OTHER, id="__import__-fromlist"),
+        # A server whose telemetry the environment can turn on.
+        pytest.param("app = FastAPI(title='x')", OTHER, id="FastAPI"),
+        pytest.param("app = fastapi.FastAPI(telemetry=None)", OTHER, id="FastAPI-None"),
+        pytest.param("app = FastAPI(telemetry={'logs': False})", OTHER, id="FastAPI-other-key"),
+        pytest.param("app = FastAPI(telemetry=settings)", OTHER, id="FastAPI-a-name"),
+        pytest.param(
+            "app = FastAPI(telemetry={'auto_configure': on})", OTHER, id="FastAPI-not-constant"
+        ),
+        pytest.param(
+            "app = FastAPI(telemetry={'auto_configure': False, **more})", OTHER, id="FastAPI-splat"
+        ),
     ],
 )
 def test_the_check_finds(source: str, path: str) -> None:
@@ -407,6 +434,8 @@ def test_the_check_finds(source: str, path: str) -> None:
         pytest.param("class Agent(Base): pass", id="a-class"),
         pytest.param("importlib.import_module('web3.middleware')", id="import_module-other"),
         pytest.param("importlib.import_module(name)", id="import_module-a-name"),
+        pytest.param("app = FastAPI(telemetry={'auto_configure': False})", id="FastAPI-off"),
+        pytest.param("def make() -> FastAPI: ...", id="FastAPI-a-type"),
     ],
 )
 @pytest.mark.parametrize("path", [SAFETY, OTHER])

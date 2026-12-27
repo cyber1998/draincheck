@@ -114,6 +114,12 @@ def _clear_langsmith_env_cache() -> None:
 
 
 @pytest.fixture(autouse=True)
+def _no_telemetry_from_test_servers(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Several tests make a FastAPI app of their own, which would read this."""
+    monkeypatch.delenv("FASTAPI_OTEL_AUTO_CONFIGURE", raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _no_langsmith_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     if not HAS_LANGSMITH:  # draincheck[langgraph] is not installed
         yield
