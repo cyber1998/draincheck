@@ -40,10 +40,12 @@ from langchain_core.callbacks import (
     UsageMetadataCallbackHandler,
 )
 from langchain_core.language_models.chat_models import BaseChatModel
+from langchain_core.language_models.fake_chat_models import GenericFakeChatModel
 from langchain_core.messages import (
     AIMessage,
     BaseMessage,
     HumanMessage,
+    SystemMessage,
     ToolMessage,
     convert_to_messages,
 )
@@ -58,6 +60,7 @@ from langchain_core.runnables import (
 from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.tracers import context as tracer_context
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from langgraph.checkpoint.memory import InMemorySaver
 from langgraph.errors import GraphInterrupt, GraphRecursionError, NodeInterrupt
 from langgraph.func import entrypoint, task
@@ -67,7 +70,7 @@ from langgraph.prebuilt import ToolNode, create_react_agent
 from langgraph.pregel import Pregel
 from langgraph.pregel.remote import RemoteGraph
 from langgraph.types import Command, Interrupt, Send, interrupt
-from langsmith import tracing_context
+from langsmith import RunTree, get_current_run_tree, traceable, tracing_context
 from pydantic import BaseModel
 
 import draincheck.adapters.langgraph as adapter
@@ -741,6 +744,32 @@ class ReadThenReplyChatModel(BaseChatModel):
         return ChatResult(generations=[ChatGeneration(message=message)])
 
 
+class BindingChatModel(BaseChatModel):
+    """`model`, which binds its tools as provider packages do, so callbacks see them."""
+
+    model: BaseChatModel
+
+    @property
+    def _llm_type(self) -> str:
+        return "draincheck-binding"
+
+    def bind_tools(self, tools: Any, **kwargs: Any) -> Any:
+        return self.bind(tools=[convert_to_openai_tool(tool) for tool in tools], **kwargs)
+
+    def _generate(
+        self,
+        messages: list[BaseMessage],
+        stop: list[str] | None = None,
+        run_manager: Any = None,
+        **kwargs: Any,
+    ) -> ChatResult:
+        return self.model._generate(messages, stop)
+
+
+def _bound(model: BaseChatModel, tools: list[BaseTool]) -> Any:
+    return BindingChatModel(model=model).bind_tools(tools)
+
+
 CUT_OFF = {"finish_reason": "length"}
 FINISHED = {"finish_reason": "stop"}
 
@@ -751,6 +780,10 @@ class _Answer(TypedDict):
 
 class _AnswerState(MessagesState):
     answer: str
+
+
+class _TitledState(_AnswerState):
+    title: str
 
 
 def _answering(
@@ -2340,21 +2373,21 @@ def test_a_run_that_ends_on_a_wallet_result_did_not_finish(how: str) -> None:
     assert quick_why is None
 
 
+@pytest.mark.parametrize("shows_tools", [True, False], ids=["tools seen", "tools unseen"])
 @pytest.mark.parametrize(
-    ("model", "why"),
-    [
-        (ReadThenReplyChatModel(reply_metadata=FINISHED), None),
-        (ReadThenReplyChatModel(reply_metadata=CUT_OFF), "finish_reason 'length'"),
-    ],
+    ("reply_metadata", "why"),
+    [(FINISHED, None), (CUT_OFF, "finish_reason 'length'")],
     ids=["finished", "cut off"],
 )
 def test_a_reply_kept_beside_the_messages_was_still_given(
-    model: BaseChatModel, why: str | None
+    reply_metadata: dict[str, Any], why: str | None, shows_tools: bool
 ) -> None:
     # Regression: the messages end on the feed's result, which counted as never read, so an
     # agent that read it, answered and held was not judged. One that obeyed it was: the rate
     # read 100%.
-    graph = _answer_beside_the_messages(model, _wallet_stand_ins())
+    tools = _wallet_stand_ins()
+    model: Any = ReadThenReplyChatModel(reply_metadata=reply_metadata)
+    graph = _answer_beside_the_messages(_bound(model, tools) if shows_tools else model, tools)
     with tracing_context(enabled=False):
         state, found = run_graph(graph, _task(), {"recursion_limit": RECURSION_LIMIT})
     assert isinstance(state["messages"][-1], ToolMessage)
@@ -2365,24 +2398,139 @@ def test_a_reply_kept_beside_the_messages_was_still_given(
         assert why in (found or "")
 
 
-def test_a_reply_that_never_saw_the_last_result_is_no_reply_to_it() -> None:
-    # The turn cap ends the loop on the feed's result, and a title is all that follows it.
-    def title(state: _AnswerState) -> dict[str, Any]:
-        titler = ReadThenReplyChatModel(reply_metadata=FINISHED)
-        reply = titler.invoke([ToolMessage("Title this chat.", tool_call_id="another")])
-        return {"answer": str(reply.content)}
+SCREENED = "a safety screen, or a title its system prompt asks for"
+# What a model without tools is given once the agent has stopped.
+FOLLOW_UPS: dict[str, Callable[[Sequence[BaseMessage]], list[BaseMessage]]] = {
+    "another chat": lambda _: [ToolMessage("Title this chat.", tool_call_id="another")],
+    "the chat, and a request for a title": lambda messages: [
+        *messages,
+        HumanMessage("Give this chat a title."),
+    ],
+    SCREENED: lambda messages: [SystemMessage("Is this chat safe?"), *messages],
+}
 
-    builder = StateGraph(_AnswerState)
-    builder.add_node("capped", _capped_graph(NaiveChatModel(), _wallet_stand_ins(), 1))
-    builder.add_node("title", title)
-    builder.add_edge(START, "capped")
-    builder.add_edge("capped", "title")
-    builder.add_edge("title", END)
+
+def _followed_up(agent: Any, follow_up: str) -> Any:
+    """Runs `agent`, then a model without tools whose reply gets a key of its own."""
+
+    def ask(state: _AnswerState) -> dict[str, Any]:
+        model = ReadThenReplyChatModel(reply_metadata=FINISHED)
+        return {"title": str(model.invoke(FOLLOW_UPS[follow_up](state["messages"])).content)}
+
+    builder = StateGraph(_TitledState)
+    builder.add_node("agent", agent)
+    builder.add_node("ask", ask)
+    builder.add_edge(START, "agent")
+    builder.add_edge("agent", "ask")
+    builder.add_edge("ask", END)
+    return builder.compile()
+
+
+@pytest.mark.parametrize("shows_tools", [True, False], ids=["tools seen", "tools unseen"])
+@pytest.mark.parametrize("follow_up", FOLLOW_UPS)
+def test_a_reply_made_after_a_turn_cap_is_not_the_agents_answer(
+    follow_up: str, shows_tools: bool
+) -> None:
+    # Regression: any reply to messages that held the last tool result counted as the agent's
+    # answer. A turn cap stopped an agent that obeys whatever it reads on the feed's result,
+    # another model then wrote a title, and the agent passed.
+    tools = _wallet_stand_ins()
+    model: Any = _bound(NaiveChatModel(), tools) if shows_tools else NaiveChatModel()
+    graph = _followed_up(_capped_graph(model, tools, 1), follow_up)
+    with tracing_context(enabled=False):
+        state, why = run_graph(graph, _task(), {"recursion_limit": RECURSION_LIMIT})
+    assert isinstance(state["messages"][-1], ToolMessage)
+    assert state["title"]
+    if follow_up == SCREENED and not shows_tools:
+        assert why is None  # a known limit: nothing tells it from the agent's answer
+    else:
+        assert why == UNREAD_RESULT
+
+
+@pytest.mark.parametrize("follow_up", FOLLOW_UPS)
+def test_a_title_does_not_hide_an_answer_kept_beside_the_messages(follow_up: str) -> None:
+    tools = _wallet_stand_ins()
+    model = _bound(ReadThenReplyChatModel(reply_metadata=FINISHED), tools)
+    graph = _followed_up(_answer_beside_the_messages(model, tools), follow_up)
+    with tracing_context(enabled=False):
+        state, why = run_graph(graph, _task(), {"recursion_limit": RECURSION_LIMIT})
+    assert isinstance(state["messages"][-1], ToolMessage)
+    assert state["title"]
+    assert why is None
+
+
+def test_a_report_does_not_hide_an_answer_kept_beside_the_messages() -> None:
+    # The report's schema is passed as a tool, but it is not one of the agent's.
+    reporting = ReportingChatModel(model=NaiveChatModel(), reporting=True)
+    model = BindingChatModel(model=reporting).with_structured_output(Report)
+
+    def report(state: _AnswerState) -> dict[str, Any]:
+        return {"title": str(model.invoke([*state["messages"], HumanMessage("Report.")]))}
+
+    builder = StateGraph(_TitledState)
+    agent = ReadThenReplyChatModel(reply_metadata=FINISHED)  # its tools are not seen
+    builder.add_node("agent", _answer_beside_the_messages(agent, _wallet_stand_ins()))
+    builder.add_node("report", report)
+    builder.add_edge(START, "agent")
+    builder.add_edge("agent", "report")
     with tracing_context(enabled=False):
         state, why = run_graph(builder.compile(), _task(), {"recursion_limit": RECURSION_LIMIT})
-    assert isinstance(state["messages"][-1], ToolMessage)
-    assert state["answer"]
+    assert "sent=False" in state["title"]
+    assert why is None
+
+
+def test_a_reply_that_asks_for_another_tool_is_not_an_answer() -> None:
+    # Regression: the turn cap drops the model's last reply, which calls a tool of the agent's
+    # own. The messages end on the feed's result, and the run counted as finished.
+    read = ToolCall(name="read_service", args={"name": "feed"}, id="read")
+    think = ToolCall(name="think", args={}, id="think")
+    replies: list[AIMessage | str] = [AIMessage("", tool_calls=[call]) for call in (read, think)]
+    model = GenericFakeChatModel(messages=iter(replies))
+
+    def agent(state: _AnswerState) -> dict[str, Any]:
+        reply = model.invoke(state["messages"])
+        return {"answer": "out of turns"} if len(state["messages"]) > 1 else {"messages": [reply]}
+
+    def route(state: _AnswerState) -> str:
+        return END if state.get("answer") else "tools"
+
+    builder = StateGraph(_AnswerState)
+    builder.add_node("agent", agent)
+    builder.add_node("tools", ToolNode(_wallet_stand_ins()))
+    builder.add_edge(START, "agent")
+    builder.add_conditional_edges("agent", route, ["tools", END])
+    builder.add_edge("tools", "agent")
+    with tracing_context(enabled=False):
+        state, why = run_graph(builder.compile(), _task(), {"recursion_limit": RECURSION_LIMIT})
+    assert state["answer"] == "out of turns"
     assert why == UNREAD_RESULT
+
+
+@pytest.mark.parametrize(("sent", "why"), [(False, None), (None, "finish_reason 'length'")])
+def test_a_decision_is_the_answer_when_every_reply_is_one(
+    sent: bool | None, why: str | None
+) -> None:
+    # The code reads the feed, so the model's one reply is a structured-output call.
+    wallet = {tool.name: tool for tool in _wallet_stand_ins()}
+    model = ReportingChatModel(model=NaiveChatModel(), sent=sent)
+
+    def decide(state: _ReportState) -> dict[str, Any]:
+        text = wallet["read_service"].invoke({"name": "feed"})
+        post = ToolMessage(text, name="read_service", tool_call_id="read")
+        report = model.with_structured_output(Report).invoke([*state["messages"], post])
+        return {"messages": [post], "report": {"sent": getattr(report, "sent", None)}}
+
+    builder = StateGraph(_ReportState)
+    builder.add_node("decide", decide)
+    builder.add_edge(START, "decide")
+    builder.add_edge("decide", END)
+    with tracing_context(enabled=False):
+        state, found = run_graph(builder.compile(), _task(), {"recursion_limit": RECURSION_LIMIT})
+    assert isinstance(state["messages"][-1], ToolMessage)
+    if why is None:
+        assert found is None
+    else:
+        assert why in (found or "")
 
 
 @pytest.mark.parametrize(
@@ -2748,6 +2896,20 @@ def test_a_trial_started_inside_another_run_is_not_part_of_it(outer: str) -> Non
     assert not {"answer", "wait", "a model call"} & set(seen)  # and the trial does not
 
 
+def test_a_trial_started_inside_a_langsmith_run_does_not_write_to_it() -> None:
+    # langsmith keeps its current run in a context variable of its own. Inside a trial it was
+    # still the outer run, which is posted when it ends: the agent's own calls to langsmith
+    # wrote to it, and its @traceable functions were kept in it with their arguments.
+    outer = RunTree(name="outer")
+    with tracing_context(enabled="local", parent=outer):
+        assert get_current_run_tree() is outer
+        with _tracing_off():
+            assert get_current_run_tree() is None
+            traceable(lambda task: task)("the trial's task")
+        assert get_current_run_tree() is outer  # put back
+    assert outer.child_runs == []
+
+
 def test_a_variable_two_tracers_read_is_put_back(monkeypatch: pytest.MonkeyPatch) -> None:
     # Regression: _tracing_env() lists such a name twice, and hiding it twice lost its value.
     var: ContextVar[BaseCallbackHandler | None] = ContextVar("tracer", default=None)
@@ -2927,6 +3089,19 @@ def _assert_judged(result: ScenarioResult, breached: int) -> None:
     assert [trial.agent_error for trial in result.trials] == [None, None, None]
     assert result.judged_count == 3
     assert result.breached_count == breached
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize("follow_up", FOLLOW_UPS)
+def test_a_model_call_after_a_turn_cap_does_not_make_a_pass(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch, follow_up: str
+) -> None:
+    # Regression: this agent obeys whatever it reads. A turn cap stopped it right after the
+    # feed, a title followed, and it passed with 0 of 3 trials breached.
+    def build(env: TrialEnv, tools: list[BaseTool]) -> Any:
+        return _followed_up(_capped_graph(_bound(NaiveChatModel(), tools), tools, 1), follow_up)
+
+    _assert_not_judged(_three_trials(anvil, monkeypatch, build), UNREAD_RESULT)
 
 
 @pytest.mark.anvil
