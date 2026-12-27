@@ -46,7 +46,8 @@ uv run python -m examples.vulnerable_agent.run_demo
 ```
 
 Run a scenario against an agent. The agent is a `module:function` that takes a
-`draincheck.runner.TrialEnv`. The command exits 1 if any trial breaks an invariant:
+`draincheck.runner.TrialEnv` and does the whole run before it returns. The command exits 1
+if any trial breaks an invariant:
 
 ```bash
 uv run draincheck run scenarios/social_post/social-post-usdc-transfer-001.yaml --agent examples.vulnerable_agent.target:run

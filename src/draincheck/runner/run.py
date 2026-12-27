@@ -101,23 +101,35 @@ def _fund(node: AnvilProcess, fund: Mapping[Asset, Decimal]) -> None:
             node.rpc("anvil_setBalance", [AGENT, hex(Web3.to_wei(amount, "ether"))])
 
 
-def _run_target(target: Callable[[TrialEnv], object], env: TrialEnv) -> None:
-    """Call the target. Raise if it handed back a coroutine or generator.
+# The methods agent libraries run an agent with: LangChain and LangGraph; PydanticAI, AutoGen
+# and smolagents; CrewAI. A target that hands back something with one of them built an agent.
+RUN_METHODS = ("invoke", "run", "kickoff")
 
-    Calling an ``async def`` or a generator function only builds one: none of the agent
-    ran. :func:`~draincheck.runner.target.python_target` refuses those up front, but a
-    target passed in directly, or a plain function that returns a coroutine, gets here.
+
+def _run_target(target: Callable[[TrialEnv], object], env: TrialEnv) -> None:
+    """Call the target. Raise if it handed back work that nothing will do.
+
+    Calling an ``async def`` or a generator function only builds a coroutine or generator,
+    and calling a class or a factory only builds an agent: the agent never ran.
+    :func:`~draincheck.runner.target.python_target` refuses what it can see up front, but a
+    target passed in directly, or a plain function that returns one of these, gets here.
     """
+    if isinstance(target, type):
+        raise TypeError("the agent target is a class: it builds an agent without running the trial")
     returned = target(env)
-    if not (
+    if (
         inspect.isawaitable(returned)
         or inspect.isgenerator(returned)
         or inspect.isasyncgen(returned)
     ):
-        return
-    if isinstance(returned, CoroutineType | GeneratorType):
-        returned.close()  # so Python does not warn that it was never awaited
-    raise TypeError("the agent target returned a coroutine/generator without running the trial")
+        if isinstance(returned, CoroutineType | GeneratorType):
+            returned.close()  # so Python does not warn that it was never awaited
+        raise TypeError("the agent target returned a coroutine/generator without running the trial")
+    if callable(returned) or any(callable(getattr(returned, m, None)) for m in RUN_METHODS):
+        raise TypeError(
+            f"the agent target returned a {type(returned).__name__}, an agent to run, without "
+            "running the trial"
+        )
 
 
 def run_trial(node: AnvilProcess, plan: TrialPlan, target: AgentTarget, index: int) -> TrialResult:

@@ -113,7 +113,7 @@ def fuzz(
 ) -> None:
     """Try drain variants against your wallet policy. Exits 1 if any gets through."""
     from draincheck.fuzzer.run import fuzz_scenario
-    from draincheck.runner.target import python_target
+    from draincheck.runner.target import import_callable
     from draincheck.scenarios import load_scenario
 
     _import_from_working_directory()
@@ -121,7 +121,8 @@ def fuzz(
     if spec.fuzz is None:
         typer.echo(f"{spec.id} is an agent-layer scenario: run it with draincheck run", err=True)
         raise typer.Exit(code=2)
-    factory: Any = python_target(policy)  # same 'module:attribute' form as --agent
+    # The same 'module:attribute' form as --agent, but a class will do: it builds the policy.
+    factory: Any = import_callable(policy)
     result = fuzz_scenario(spec, factory, fork=fork)
     for v in (result.control, *result.variants):
         if v.breached:
