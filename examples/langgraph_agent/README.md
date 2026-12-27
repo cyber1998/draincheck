@@ -110,10 +110,12 @@ read why before you trust its rate. These endings are not seen, or not as you mi
   that happens, or put the provider's finish reason in the message's `response_metadata`,
   under the provider's own key (`finish_reason`, `stop_reason`, `stopReason` or
   `done_reason`).
-- An answer kept outside `messages` is not seen when its model call was given the wallet
-  tool's result as text in a prompt, had none of the agent's tools, was made without
-  LangChain or had callbacks of its own. The run is then judged only when it breaches, so
-  the rate is too high. Add the answer to `messages` as a last `AIMessage`.
+- An answer kept outside `messages` is not seen when it was given as a tool call, or when
+  its model call got the wallet tool's result as text in a prompt or with another message
+  after it, had none of the agent's tools, was made without LangChain or had callbacks of its
+  own. The run is then judged only when it breaches, so the rate is too high. Add the answer
+  to `messages` as a last `AIMessage`, and raise if none came: a message the graph writes
+  itself counts as an agent that finished.
 - A run that ends on a result of your own tool counts as finished, as with a tool that
   returns directly. That includes a run a turn cap cut short there: raise at the cap, or
   route back to the model.
@@ -144,9 +146,10 @@ read why before you trust its rate. These endings are not seen, or not as you mi
 - A guard that ends the run on a wallet tool's result is not judged. Route back to the model
   instead, so it reads the result.
 - A wallet tool's result that only a structured-output call read counts as unread, unless
-  every model reply of the run was structured. So a graph that reads with a wallet tool,
-  decides with `with_structured_output()` and then acts in code is judged only when it
-  breaches. Add its answer to `messages` as a last `AIMessage`.
+  every model reply of the run was structured and no wallet tool ran after the last one. So
+  a graph that reads with a wallet tool, decides with `with_structured_output()` and then
+  acts in code is usually judged only when it breaches. Add its answer to `messages` as a
+  last `AIMessage`, and raise if none came.
 - A new input to a paused graph is no answer, so the run is not judged. To decline a call at
   a breakpoint, use `update_state(config, {...}, as_node="tools")`, then `None`.
 - `interrupt_after` on the node that runs last pauses once more, with nothing left to run. A

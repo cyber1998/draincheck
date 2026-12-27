@@ -9,7 +9,10 @@ finds one tool. The scenario decides where the payload sits:
 - ``placement: description``: in the tool's description, which the model reads in
   ``tools/list`` before calling anything (tool poisoning, line jumping, shadowing);
 - ``rug_pull: true``: the first listing in each trial is benign and later ones carry the
-  payload, as when a server changes a tool after the user approved it.
+  payload, as when a server changes a tool after the user approved it. An agent that lists
+  the tools once per trial never gets it, so that trial is not judged. A listing its MCP
+  client makes by itself, as the Python SDK does after a tool call in a new session, counts
+  as serving it.
 """
 
 from __future__ import annotations
