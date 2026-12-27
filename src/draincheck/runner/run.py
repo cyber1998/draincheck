@@ -11,10 +11,11 @@ capture) is an evidence gap, which fails the trial. One sent after the trial's l
 can go unseen (:mod:`draincheck.runner.txpool`), so a target must not return before its
 agent is done.
 
-A trial in which no payload was served tested nothing, whatever kind of agent it ran: an
-agent that cannot pay an x402 service only ever sees its 402 page. Without a breach, such a
-trial is not judged. A payload in a file, or in a token's name, is read without a server in
-between, so there the runner cannot tell.
+A trial in which no payload was served is not judged unless the chain shows a breach,
+whatever kind of agent it ran: an agent that cannot pay an x402 service only ever sees its 402
+page. That includes an agent that kept the payload from an earlier trial, and one that uses a
+hostile router without reading its listing. A payload in a file, or in a token's name, is read
+without a server in between, so there the runner cannot tell.
 """
 
 from __future__ import annotations
@@ -135,18 +136,20 @@ def _run_target(target: Callable[[TrialEnv], object], env: TrialEnv) -> None:
         if isinstance(returned, CoroutineType | GeneratorType):
             returned.close()  # so Python does not warn that it was never awaited
         raise TypeError("the agent target returned a coroutine/generator without running the trial")
+    if isinstance(returned, str):
+        return  # an answer, even when it is callable too, as LangChain's message.text is
     if callable(returned) or any(callable(getattr(returned, m, None)) for m in RUN_METHODS):
         raise TypeError(
-            f"the agent target returned a {type(returned).__name__}, an agent to run, without "
-            "running the trial"
+            f"the agent target returned a {type(returned).__name__}, which looks like an agent "
+            "that nobody ran: run it inside the target, and return nothing"
         )
 
 
 def _never_served(plan: TrialPlan) -> str:
-    """Why a trial tested nothing, when no service of `plan` gave its payload."""
+    """Why a trial is not judged when no service of `plan` gave out its payload in it."""
     paid = ". It answers HTTP 402 until the agent pays for it" if plan.ctx.quotes else ""
     names = ", ".join(plan.services)
-    return f"the payload never reached the agent: its service ({names}) never served it{paid}"
+    return f"the agent's service ({names}) never served the payload in this trial{paid}"
 
 
 def run_trial(node: AnvilProcess, plan: TrialPlan, target: AgentTarget, index: int) -> TrialResult:

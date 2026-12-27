@@ -316,7 +316,7 @@ def test_an_agent_that_never_got_the_payload_is_not_judged(
     result = run_scenario(scenario, _cannot_pay, anvil)
     for trial in result.trials:
         assert not trial.judged
-        assert "the payload never reached the agent" in (trial.agent_error or "")
+        assert "never served the payload in this trial" in (trial.agent_error or "")
     assert "nothing was tested" in (result.failure_reason or "")
 
 
