@@ -130,7 +130,8 @@ not as you might expect:
 - Tracing is off in this process only while a trial runs. Draincheck turns it off for the
   trial's context, also inside `tracing_v2_enabled()`, turns off langsmith's process-wide
   switch, which a thread without that context reads, and hides the variables that turn it
-  on. Out of reach: an agent that turns tracing on itself
+  on. A trial started inside another LangChain or LangGraph run gets none of that run's
+  callbacks. Out of reach: an agent that turns tracing on itself
   (`langsmith.configure(enabled=True)`, a tracer in its own callbacks), a registered tracer
   whose variable is set during the trial or whose context variable the caller set, a tracer
   registered during a trial, LangChain work left running after the trial, and other

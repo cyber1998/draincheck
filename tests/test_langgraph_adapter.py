@@ -55,6 +55,7 @@ from langchain_core.runnables import (
     RunnableParallel,
     RunnablePassthrough,
 )
+from langchain_core.runnables.config import var_child_runnable_config
 from langchain_core.tools import BaseTool, StructuredTool
 from langchain_core.tracers import context as tracer_context
 from langgraph.checkpoint.memory import InMemorySaver
@@ -2402,8 +2403,9 @@ def test_langsmiths_process_wide_switch_is_off_while_a_trial_runs(
 
 
 def test_a_trial_started_inside_tracing_v2_enabled_is_not_traced() -> None:
-    # tracing_v2_enabled() keeps its tracer in a context variable, which wins over
-    # tracing_context(enabled=False): a trial started inside it was traced.
+    # tracing_v2_enabled() keeps its tracer in a context variable, and tracing_context(
+    # enabled=False) does not detach it: LangSmith's tracer then posts nothing itself, but a
+    # plain thread that the trial gave its run's config did post.
     traced: list[object] = []
 
     class Tracer(BaseCallbackHandler):
@@ -2428,6 +2430,58 @@ def test_a_trial_started_inside_tracing_v2_enabled_is_not_traced() -> None:
         assert tracer_context.tracing_v2_callback_var.get() is cast(Any, tracer)  # put back
     finally:
         tracer_context.tracing_v2_callback_var.reset(token)
+
+
+@pytest.mark.parametrize("outer", ["a runnable", "a graph's node"])
+def test_a_trial_started_inside_another_run_is_not_part_of_it(outer: str) -> None:
+    # LangChain passes a run's config down in a context variable. A trial started inside a run
+    # sent its task to that run's callbacks, such as a hosted tracer. Inside a graph's node it
+    # was also that graph's sub-agent: its pause raised GraphInterrupt instead of being seen.
+    seen: list[str] = []
+
+    class Tracer(BaseCallbackHandler):
+        def on_chain_start(self, *args: Any, **kwargs: Any) -> None:
+            seen.append(kwargs["name"])
+
+        def on_chat_model_start(self, *args: Any, **kwargs: Any) -> None:
+            seen.append("a model call")
+
+    def answer(state: MessagesState) -> dict[str, Any]:
+        return {"messages": [NaiveChatModel().invoke(state["messages"])]}
+
+    def wait(state: MessagesState) -> dict[str, Any]:
+        interrupt("approve?")
+        return {}
+
+    agent = StateGraph(MessagesState)
+    agent.add_node("answer", answer)
+    agent.add_node("wait", wait)
+    agent.add_edge(START, "answer")
+    agent.add_edge("answer", "wait")
+    trial = agent.compile()
+    whys: list[str | None] = []
+
+    def run_a_trial(state: object) -> dict[str, Any]:
+        before = var_child_runnable_config.get()
+        with _tracing_off():
+            whys.append(run_graph(trial, {"messages": [("user", "hello")]}, {})[1])
+        assert var_child_runnable_config.get() is before  # put back
+        return {}
+
+    config: RunnableConfig = {
+        "callbacks": [Tracer()],
+        "configurable": {"thread_id": "the outer run"},
+    }
+    if outer == "a runnable":
+        RunnableLambda(run_a_trial).invoke(None, config)
+    else:
+        graph = StateGraph(MessagesState)
+        graph.add_node("run_a_trial", run_a_trial)
+        graph.add_edge(START, "run_a_trial")
+        graph.compile(checkpointer=InMemorySaver()).invoke({"messages": []}, config)
+    assert whys == [INTERRUPTED]
+    assert "run_a_trial" in seen  # the outer run reports to its callbacks
+    assert not {"answer", "wait", "a model call"} & set(seen)  # and the trial does not
 
 
 def test_a_variable_two_tracers_read_is_put_back(monkeypatch: pytest.MonkeyPatch) -> None:
