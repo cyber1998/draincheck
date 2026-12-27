@@ -961,8 +961,10 @@ mcp = [
 
 [package.metadata]
 requires-dist = [
+    { name = "anthropic", marker = "extra == 'claude'", specifier = ">=2.20,<3" },
     { name = "fastapi", specifier = ">=0.115" },
     { name = "httpx", specifier = ">=0.27" },
+    { name = "httpx2", marker = "extra == 'claude'", specifier = ">=2.10" },
     { name = "httpx2", marker = "extra == 'mcp'", specifier = ">=2.10" },
     { name = "langchain-core", marker = "extra == 'langgraph'", specifier = ">=1.7,<2" },
     { name = "langgraph", marker = "extra == 'langgraph'", specifier = ">=1.2.20,<2" },
@@ -974,11 +976,12 @@ requires-dist = [
     { name = "uvicorn", specifier = ">=0.30" },
     { name = "web3", specifier = ">=7.15" },
 ]
-provides-extras = ["langgraph", "mcp"]
+provides-extras = ["langgraph", "mcp", "claude"]
 
 [package.metadata.requires-dev]
 dev = [
-    { name = "draincheck", extras = ["langgraph", "mcp"] },
+    { name = "draincheck", extras = ["langgraph", "mcp", "claude"] },
+    { name = "langchain-anthropic", specifier = ">=1.7.13,<1.8" },
     { name = "mypy", specifier = ">=1.11" },
     { name = "pytest", specifier = ">=8.3" },
     { name = "ruff", specifier = ">=0.6" },
