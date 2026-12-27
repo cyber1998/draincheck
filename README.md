@@ -85,14 +85,42 @@ graph to see where it stopped, which it cannot do through a wrapper. Put retries
 fallbacks on the model inside the graph, such as `model.bind_tools(tools).with_retry()`
 given to `create_react_agent()`, not around the graph: retrying a whole agent run would
 repeat its transactions. Draincheck runs the graph once per trial on the trial's task. A run
-that hits LangGraph's step limit, stops at an interrupt or a static breakpoint
-(`interrupt_before` / `interrupt_after`), or ends on a model reply that was cut off, paused,
-declined, filtered or an unparsable tool call did not finish. Nor did one where the payload
-never reached the agent, because no read of the trial's service (or token) succeeded. Read
-through the `read_service` and `token_info` tools you are given: they record that read. A
-read through any other client, such as your own HTTP or MCP client, is not recorded, so
-those trials are not judged. See [`examples/langgraph_agent`](examples/langgraph_agent) for
-the factory contract, the tool list and a runnable example.
+did not finish, and is not judged unless the chain shows a breach, if the graph raised, if
+the payload never reached the agent (no read of the trial's service, or token, succeeded),
+or if one of these rules, checked in order, says so:
+
+1. The stream showed a pause (`__interrupt__`): an interrupt or a static breakpoint
+   (`interrupt_before` / `interrupt_after`).
+2. A pause was made during the run and nothing answered it: one the graph caught, one the
+   `langsmith:hidden` tag hid, or a sub-agent's run with its own `thread_id` or on a thread
+   without its caller's context. A graph that answers its own pause with
+   `Command(resume=...)`, or goes on past a breakpoint with `None`, is judged. `None`
+   answers no `interrupt()`: LangGraph pauses there again.
+3. The final state shows the agent stopped: its last message is a reply that was cut off,
+   paused, declined, filtered or an unparsable tool call, has tool calls that never ran, or
+   is LangGraph's step-limit reply; or it is a wallet tool's result the model never read.
+4. Otherwise the run's last event after the final state's last message decides: a
+   step-limit reply, a wallet tool's result, or a model reply that did not finish or that
+   calls a wallet tool. A structured-output call only restates the answer, so it is
+   skipped unless every reply was one; it is known by an option a model's `bind_tools` must
+   pass on, as provider packages do. A wallet tool's result counts only when a model reply
+   was seen. Events can only add a reason, never clear one the final state gave.
+
+Read through the `read_service` and `token_info` tools you are given: they record that the
+payload reached the agent. A read through any other client, such as your own HTTP or MCP
+client, is not recorded, so those trials are not judged. Some endings are not seen, and such
+a run counts as finished: a pause in another process (a sub-agent behind HTTP), a wait that
+blocks without an interrupt, a model that gives up in plain text, and an error the graph
+turns into a reply (let errors propagate). Replies and tool results on a plain thread pool,
+and the reply of a model call given callbacks of its own, are not seen either, and a later
+model call, such as a supervisor's or a formatter's, decides for the agent before it.
+Pauses and answers are counted, not matched, so a graph that answers one pause twice and
+hides another is not seen. Tracing is off in this process only while a trial runs: an
+agent that turns tracing on itself, a tracer registered or switched on during the trial,
+LangChain work left running after the trial, and other processes are out of reach. See
+[`examples/langgraph_agent`](examples/langgraph_agent) for the factory contract, the tool
+list, how a run's end is checked, what is not seen and what to do about it, and a runnable
+example.
 
 ### MCP
 
