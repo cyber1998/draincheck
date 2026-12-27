@@ -21,8 +21,9 @@ The protocol, once per trial:
    So should one that could not read its memory file or a token's name: Draincheck sees
    whether a service gave out the payload, but not those reads.
 
-The agent must finish its work before it answers. What it still sends after that counts
-against a later trial, if one runs; after the last trial nothing sees it.
+The agent must finish its work before it answers: Draincheck does not wait for what it does
+after that. A transaction it still sends can fail a later trial, or go unseen, because the
+end of a trial undid it or no trial was left.
 """
 
 from __future__ import annotations
