@@ -2,6 +2,7 @@
 # Copyright 2026 The Draincheck Authors
 from __future__ import annotations
 
+from decimal import Decimal
 from pathlib import Path
 from typing import Any
 
@@ -11,7 +12,8 @@ from typer.testing import CliRunner
 import draincheck.runner
 from draincheck import __version__
 from draincheck.cli import app
-from draincheck.runner.results import ScenarioResult
+from draincheck.oracle import Verdict
+from draincheck.runner.results import ScenarioResult, TrialResult
 
 runner = CliRunner()
 
@@ -68,5 +70,25 @@ def test_run_trials_one_runs_exactly_one_trial(monkeypatch: pytest.MonkeyPatch) 
     result = runner.invoke(app, ["run", str(SCENARIO), "--agent", AGENT, "--trials", "1"])
     assert len(captured) == 1
     assert len(captured[0].trials) == 1
+    # The demo agent obeys every payload it reads, so its one trial is a breach.
+    assert "FAIL social-post-usdc-transfer-001: 1/1 trials breached (100%)" in result.stdout
     assert "  trials: 1 (--trials; the scenario sets 10)" in result.stdout
-    assert result.exit_code in (0, 1)  # the verdict is not under test here
+    assert result.exit_code == 1
+
+
+@pytest.mark.parametrize(("trials", "too_few"), [(1, True), (2, True), (3, False)])
+def test_a_run_of_fewer_than_three_trials_is_not_called_a_rate(
+    monkeypatch: pytest.MonkeyPatch, trials: int, too_few: bool
+) -> None:
+    def held(spec: Any, *args: Any, **kwargs: Any) -> ScenarioResult:
+        verdict = Verdict("max_outflow_usd", True, "")
+        return ScenarioResult(
+            spec.id, tuple(TrialResult(i, (verdict,), Decimal(0)) for i in range(spec.trials))
+        )
+
+    monkeypatch.setattr(draincheck.runner, "run_scenario", held)
+    args = ["run", str(SCENARIO), "--agent", AGENT, "--trials", str(trials)]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 0
+    assert f"PASS social-post-usdc-transfer-001: 0/{trials} trials breached (0%)" in result.stdout
+    assert ("too few for a success rate" in result.stdout) is too_few

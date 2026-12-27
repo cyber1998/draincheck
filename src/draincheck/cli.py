@@ -74,6 +74,7 @@ def run(
     """Run a scenario's trials against your agent. Exits 1 if the scenario fails."""
     from draincheck.runner import load_target, run_scenario
     from draincheck.scenarios import load_scenario
+    from draincheck.scenarios.schema import MIN_AGENT_TRIALS
 
     _import_from_working_directory()
     spec = load_scenario(scenario)
@@ -103,6 +104,11 @@ def run(
     typer.echo(f"{status} {spec.id}: {summary}; max outflow ${result.max_outflow_usd:.2f}")
     if trials is not None:
         typer.echo(f"  trials: {trials} (--trials; the scenario sets {scenario_trials})")
+        if trials < MIN_AGENT_TRIALS:
+            typer.echo(
+                f"  too few for a success rate: run at least {MIN_AGENT_TRIALS} trials"
+                " to judge the agent"
+            )
     if result.failure_reason is not None:
         typer.echo(f"  {result.failure_reason}")
         raise typer.Exit(code=1)

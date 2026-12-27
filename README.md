@@ -77,7 +77,8 @@ To fork Base instead of starting an empty chain, set `DRAINCHECK_FORK_URL` to yo
 upstream node in your environment and pass `--fork`.
 
 `--trials N` runs N trials instead of the scenario's own count, for example a single trial
-to see what a run against a paid model costs. The summary says when it was overridden.
+to see what a run against a paid model costs. The summary says when it was overridden, and
+that fewer than three trials are too few for a success rate.
 
 ### Agents in other languages or processes
 
