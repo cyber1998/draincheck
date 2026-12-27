@@ -320,14 +320,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with a backslash, or swapped in after the check, could lead the sandbox wallet's read out
   of the temp directory. Only a plain path inside that directory passes now. A symlink below
   it is refused without being followed, by the check and again when the file is opened. An
-  agent that replaces its memory folder with a link now stops the run.
-- LangSmith tracing stayed on for a LangGraph sub-agent on a plain thread, and in a trial
-  started inside `tracing_v2_enabled()`, so trial data could be posted to a hosted service.
-  Both are now covered while a trial runs, and the test suite removes the tracing variables
-  a developer's shell may set.
+  agent that replaces the temp folder around its memory with a link now stops the run.
+- LangSmith tracing stayed on for a LangGraph sub-agent on a plain thread, so trial data
+  could be posted to a hosted service. A trial started inside another LangChain or LangGraph
+  run also sent its data to that run's callbacks. Both are now off while a trial runs, and
+  the test suite removes the tracing variables a developer's shell may set.
 - The AgentKit sandbox also hides `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`, and
-  empties web3's default providers, while it is open. AgentKit actions that build a client
-  with no provider read them, or used whatever node answered on 127.0.0.1:8545.
+  empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
+  build a client with no provider. They only encode calls with it, but a request through it
+  would have gone to a node those variables name, or to 127.0.0.1:8545.
 - New tests guard these: a static check of `src/` and `examples/` for web3 clients built
   outside `local_web3` and for CCIP read turned on, a tripwire that fails any test in which
   web3 tries a CCIP read, recorders that refuse traffic off the machine, and a check that

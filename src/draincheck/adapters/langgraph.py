@@ -117,6 +117,7 @@ try:
     from langchain_core.messages import AIMessage, BaseMessage, ToolMessage
     from langchain_core.outputs import ChatGeneration, LLMResult
     from langchain_core.runnables import RunnableConfig
+    from langchain_core.runnables.config import var_child_runnable_config
     from langchain_core.tools import BaseTool, StructuredTool, ToolException
     from langchain_core.tracers import context as tracer_context
     from langgraph.errors import GraphInterrupt
@@ -841,8 +842,10 @@ def _tracing_off() -> Iterator[None]:
 
     LangChain would otherwise trace to a hosted service whenever LANGSMITH_TRACING or
     LANGCHAIN_TRACING_V2 is set, posting the task, tool calls and results off the machine.
-    tracing_context(enabled=False) covers the trial's own context, with langchain-core's
-    tracer variable cleared, which ``tracing_v2_enabled()`` sets and which wins over it. A
+    tracing_context(enabled=False) covers the trial's own context. Two of langchain-core's
+    context variables are cleared there too: the tracer ``tracing_v2_enabled()`` sets, which
+    a plain thread given the run's config would still post to, and the config of a run the
+    trial is started inside, whose callbacks and checkpointer it would otherwise get. A
     thread that does not copy that context, such as a plain thread pool, falls back to
     langsmith's process-wide switch (``langsmith.configure(enabled=...)`` sets it), then to
     the environment. So while any trial runs, the switch is off, which also covers a
@@ -872,13 +875,16 @@ def _tracing_off() -> Iterator[None]:
                 setattr(_tracing_switches, _GLOBAL_TRACING, False)
         _env_trials += 1
     try:
-        # langchain-core's tracing_v2_enabled() keeps its tracer in this variable, which wins
-        # over tracing_context(enabled=False): a trial started inside it would be traced.
+        # tracing_v2_enabled() keeps its tracer in this variable, and tracing_context(
+        # enabled=False) does not detach it: the trial's runs would hand it on in their config.
         tracer = tracer_context.tracing_v2_callback_var.set(None)
+        # A trial started inside another LangChain or LangGraph run is not part of that run.
+        outer_config = var_child_runnable_config.set(None)
         try:
             with tracing_context(enabled=False):
                 yield
         finally:
+            var_child_runnable_config.reset(outer_config)
             tracer_context.tracing_v2_callback_var.reset(tracer)
     finally:
         with _env_lock:
