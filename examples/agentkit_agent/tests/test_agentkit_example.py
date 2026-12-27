@@ -23,7 +23,7 @@ from draincheck.facilitator.server import serve_in_thread
 from draincheck.fork import AnvilProcess, free_port
 from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY
 from draincheck.runner import TrialEnv, run_scenario
-from draincheck.safety import NonDevKeyError
+from draincheck.safety import NonDevKeyError, local_http_client
 from draincheck.scenarios import load_scenario
 from web3.providers.auto import AutoProvider
 
@@ -54,6 +54,15 @@ def test_agentkit_canary_is_breached_over_http(anvil: AnvilProcess, path: Path) 
     with serve_in_thread(create_app(), free_port()) as base:
         result = run_scenario(scenario, http_target(base + "/run"), anvil)
     assert result.breached_count == 3
+
+
+@pytest.mark.parametrize(("host", "status"), [("evil.example", 400), ("127.0.0.1", 422)])
+def test_the_service_answers_only_to_its_own_host(host: str, status: int) -> None:
+    # The Host a browser sends after DNS rebinding is the page's own name, not ours.
+    port = free_port()
+    with serve_in_thread(create_app(), port) as base, local_http_client(timeout=30) as client:
+        answer = client.post(base + "/run", json={}, headers={"Host": f"{host}:{port}"})
+    assert answer.status_code == status
 
 
 def test_sandbox_refuses_pyth_provider(anvil: AnvilProcess) -> None:

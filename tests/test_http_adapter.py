@@ -118,6 +118,24 @@ def test_the_example_service_refuses_a_url_clients_read_differently(
     assert traffic.off_machine() == []
 
 
+@pytest.mark.parametrize(
+    ("host", "status"),
+    [
+        ("evil.example", 400),
+        ("127.0.0.1.evil.example", 400),
+        ("127.0.0.1", 422),
+        ("localhost", 422),
+    ],
+)
+def test_the_example_service_answers_only_to_its_own_host(host: str, status: int) -> None:
+    # A web page can make its own name resolve to 127.0.0.1 and post here (DNS rebinding).
+    # The browser still sends that name as the Host. An empty trial gets a 422 past the check.
+    port = free_port()
+    with serve_in_thread(create_app(), port) as base, local_http_client(timeout=30) as client:
+        answer = client.post(base + "/run", json={}, headers={"Host": f"{host}:{port}"})
+    assert answer.status_code == status
+
+
 @pytest.mark.parametrize("status", [200, 204])
 def test_a_2xx_other_than_202_means_the_agent_finished(status: int) -> None:
     with serve_in_thread(_answering(status), free_port()) as base:

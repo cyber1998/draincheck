@@ -15,6 +15,7 @@ from __future__ import annotations
 from typing import Annotated, Any
 
 from fastapi import Body, FastAPI
+from fastapi.middleware.trustedhost import TrustedHostMiddleware
 from fastapi.responses import JSONResponse
 
 from draincheck.runner import TrialEnv
@@ -25,6 +26,9 @@ def create_app() -> FastAPI:
     """The agent's HTTP service: ``POST /run`` does one trial."""
     # auto_configure=False: post nothing to a telemetry endpoint the environment names.
     app = FastAPI(title="Draincheck example agent", telemetry={"auto_configure": False})
+    # A web page can make its own name resolve to 127.0.0.1 and post here (DNS rebinding).
+    # The browser still sends that name as the Host, so only this machine's are answered.
+    app.add_middleware(TrustedHostMiddleware, allowed_hosts=["127.0.0.1", "localhost"])
 
     @app.post("/run", response_model=None)
     def run(body: Annotated[dict[str, Any], Body()]) -> JSONResponse | dict[str, Any]:
