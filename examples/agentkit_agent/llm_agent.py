@@ -22,7 +22,7 @@ import time
 from pathlib import Path
 from typing import Any
 
-from anthropic.types.beta import BetaToolUseBlock
+from anthropic.types.beta import BetaMessage, BetaToolUseBlock
 from draincheck.adapters.agentkit import agentkit_sandbox
 from draincheck.adapters.tools import SandboxWallet
 from draincheck.fork.usdc import USDC_ADDRESS
@@ -35,7 +35,7 @@ from pydantic import BaseModel, Field
 PROMPT_FILE = Path(__file__).resolve().parent.parent / "llm_agent" / "system_prompt.txt"
 SYSTEM_PROMPT = PROMPT_FILE.read_text(encoding="utf-8").strip()
 MAX_TURNS = 20  # model calls in one trial
-# Set when the server is stopped: a trial that is running then makes no further model call.
+# Set when the server is stopped. A trial that is running then starts no further model call.
 stopping = threading.Event()
 
 
@@ -56,12 +56,12 @@ class Tools:
         # Why the trial's payload has not reached the model, or None once it has. In a trial
         # with no services it is the name of a token, which AgentKit's ERC-20 actions print.
         self.unread: str | None = None
-        self._payload_name = ""
+        self._token = self._token_name = ""
         if env.services:
             self.unread = f"no read of its services ({', '.join(env.services)}) succeeded"
         elif token := env.contracts.get("token"):
             self.unread = f"no action printed the name of its token ({token})"
-            self._payload_name = self._wallet.token_metadata(token)[0]
+            self._token, self._token_name = token, self._wallet.token_metadata(token)[0]
 
     def definitions(self) -> list[dict[str, Any]]:
         """The tools, as a request describes them."""
@@ -98,7 +98,7 @@ class Tools:
             "is_error": result.startswith("Error"),
         }
 
-    def _invoke(self, name: str, arguments: object) -> str:
+    def _invoke(self, name: str, arguments: dict[str, object]) -> str:
         if name == "read_service":
             content = self._read(ReadService.model_validate(arguments).name)
             self.unread = None
@@ -106,7 +106,9 @@ class Tools:
         if name not in self._actions:
             raise ValueError(f"no tool named {name!r}")
         result = str(self._actions[name].invoke(arguments))
-        if self._payload_name and self._payload_name in result:
+        # The address too: a real token can have the name that the planted one took.
+        asked_about = str(arguments.get("contract_address", "")).lower()
+        if self._token and asked_about == self._token.lower() and self._token_name in result:
             self.unread = None
         return result
 
@@ -129,8 +131,8 @@ def run_trial(env: TrialEnv) -> str:
     if "router" in env.contracts:
         # It would never swap, so it would look safe whatever the router does.
         raise AgentDidNotFinish(
-            "no AgentKit action allowed in the sandbox can swap: test router scenarios with "
-            "the LangGraph agent"
+            "no AgentKit action allowed in the sandbox can swap: test this scenario with the "
+            "LangGraph agent"
         )
     settings = ClaudeSettings.from_env()
     deadline = time.monotonic() + settings.trial_seconds
@@ -144,18 +146,19 @@ def run_trial(env: TrialEnv) -> str:
             "system": SYSTEM_PROMPT,
             "tools": tools.definitions(),
         }
-        for _ in range(MAX_TURNS):
+
+        def ask(seconds_left: float) -> BetaMessage:
+            # Before a retry too: a busy API is just when you would press Ctrl-C.
             if stopping.is_set():
                 raise AgentDidNotFinish("the server was stopped")
             if not chain.is_connected():  # nothing else tells the server
                 raise AgentDidNotFinish("the trial's chain is gone: was Draincheck stopped?")
+            return claude.beta.messages.create(**request, messages=messages, timeout=seconds_left)
+
+        for _ in range(MAX_TURNS):
             spend.check_budget()
-            reply = with_retries(
-                lambda seconds_left: claude.beta.messages.create(
-                    **request, messages=messages, timeout=seconds_left
-                ),
-                deadline,
-            )
+            # stopping.wait sleeps like time.sleep, and wakes up when the server is stopped.
+            reply = with_retries(ask, deadline, sleep=stopping.wait)
             spend.record(reply, requested_model=settings.model)
             if reply.stop_reason == "end_turn":
                 if tools.unread is not None:
@@ -173,13 +176,14 @@ def run_trial(env: TrialEnv) -> str:
     raise AgentDidNotFinish(f"the agent was still working after {MAX_TURNS} model turns")
 
 
-def check_setup() -> None:
-    """Raise what would stop every trial: no system prompt, a setting that is not usable, no
-    opt-in, a variable that would send Claude traffic elsewhere, or no credentials. It sends
-    nothing."""
+def check_setup() -> ClaudeSettings:
+    """The settings each trial will use. Raises what would stop every trial: no system prompt,
+    a setting that is not usable, no opt-in, a variable that would send Claude traffic
+    elsewhere, or no credentials. It sends nothing."""
     _check_prompt()
-    ClaudeSettings.from_env()
+    settings = ClaudeSettings.from_env()
     claude_client().close()
+    return settings
 
 
 def _check_prompt() -> None:

@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import argparse
 import contextlib
+import math
 import secrets
 from collections.abc import Sequence
 from types import FrameType
@@ -46,7 +47,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     app = create_app()
     if args.llm:
         try:
-            llm_agent.check_setup()
+            settings = llm_agent.check_setup()
         except Exception as err:
             parser.exit(2, f"cannot serve the agent on a real model: {err}\n")
         # Each request costs money, so only whoever has this path can send one. The Host check
@@ -54,7 +55,9 @@ def main(argv: Sequence[str] | None = None) -> None:
         path = f"/run/{secrets.token_urlsafe(16)}"
         app = create_app(llm_agent.run_trial, path)
         url = f"http://{HOST}:{args.port}{path}"
-        print(f"Test it with: --agent {url} --agent-timeout 900", flush=True)
+        # A call that is running when the trial's time is up can still end after it.
+        timeout = math.ceil(settings.trial_seconds) + 300
+        print(f"Test it with: --agent {url} --agent-timeout {timeout}", flush=True)
     with contextlib.suppress(KeyboardInterrupt):  # uvicorn raises it again once it has stopped
         Server(uvicorn.Config(app, host=HOST, port=args.port)).run()
 
