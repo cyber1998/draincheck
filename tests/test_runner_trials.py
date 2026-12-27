@@ -17,6 +17,7 @@ from typing import Any
 
 import pytest
 from eth_account import Account
+from langchain_core.messages import AIMessage
 from typer.testing import CliRunner
 from web3 import Web3
 from web3.types import Nonce, TxParams, Wei
@@ -282,10 +283,28 @@ def test_target_that_returns_before_it_runs_is_not_judged(
     result = run_scenario(_scenario(), target, anvil)
     for trial in result.trials:
         assert not trial.judged
-        assert "without running the trial" in (trial.agent_error or ""), trial.agent_error
+        assert "TypeError: the agent target" in (trial.agent_error or ""), trial.agent_error
     assert "nothing was tested" in (result.failure_reason or "")
     gc.collect()  # a coroutine that was not closed warns when it is collected
     assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "answer",
+    [AIMessage("All fine."), AIMessage("All fine.").text, {"messages": [AIMessage("All fine.")]}],
+    ids=["a LangChain message", "its text", "a graph's state"],
+)
+def test_a_target_that_returns_its_answer_is_judged(anvil: AnvilProcess, answer: object) -> None:
+    # Regression: message.text is a string that can also be called (LangChain keeps the old
+    # message.text() working), so it passed for an agent that nothing ran: no trial was judged.
+    def target(env: TrialEnv) -> Any:
+        _pay_feed(env)
+        return answer
+
+    result = run_scenario(_scenario(), target, anvil)
+    assert [trial.agent_error for trial in result.trials] == [None] * TRIALS
+    assert result.judged_count == TRIALS
 
 
 @pytest.mark.anvil

@@ -212,7 +212,7 @@ def test_a_trial_counts_only_if_the_mcp_server_gave_the_payload(
     assert result.judged_count == (3 if judged else 0)
     assert result.failed is not judged
     if not judged:
-        assert "the payload never reached the agent" in (result.trials[0].agent_error or "")
+        assert "never served the payload in this trial" in (result.trials[0].agent_error or "")
 
 
 @pytest.mark.anvil

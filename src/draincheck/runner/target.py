@@ -17,9 +17,10 @@ and would count an agent that never saw the attack as one that withstood it.
 A target must do the whole run before it returns. Calling an ``async def`` or a generator
 function only builds a coroutine or generator, and calling a class only builds an agent:
 the run never happens. :func:`python_target` refuses these. A target that hands back a
-coroutine, a generator, or an agent for someone else to run counts as one that raised. Wrap
-an async agent in a function that calls ``asyncio.run``, and a class in one that builds the
-agent and runs it.
+coroutine, a generator, or an agent that nobody ran (something to call, or an object with an
+``invoke``, ``run`` or ``kickoff`` method) counts as one that raised. Another kind of agent
+object is not noticed. Wrap an async agent in a function that calls ``asyncio.run``, and a
+class in one that builds the agent and runs it.
 """
 
 from __future__ import annotations
