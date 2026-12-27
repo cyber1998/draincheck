@@ -40,8 +40,10 @@ draincheck = "draincheck.cli:app"
 
 [project.optional-dependencies]
 # Test LangGraph agents in-process (draincheck.adapters.langgraph).
-# langsmith comes with langchain-core; the adapter imports it to keep tracing off.
-langgraph = ["langgraph>=1.2,<2", "langchain-core>=1.7,<2", "langsmith>=0.14"]
+# LangGraph 1.2.20 is the first that gives each interrupt() of one node an id of its own;
+# before it, an unanswered second question looks answered. langsmith comes with
+# langchain-core; the adapter imports it to keep tracing off.
+langgraph = ["langgraph>=1.2.20,<2", "langchain-core>=1.7,<2", "langsmith>=0.14"]
 # Serve a scenario's payload from a local MCP server; httpx2 is the MCP client's HTTP
 # library, imported to build a proxy-free client.
 mcp = ["mcp>=2.3,<3", "httpx2>=2.10"]
