@@ -8,8 +8,8 @@ Three layers, each enough on its own to keep traffic on api.anthropic.com:
    traffic goes or what it carries. It fails closed, with a message saying what to unset.
 2. The client is built with an explicit ``base_url`` (see :mod:`draincheck.llm.client`),
    which beats ``ANTHROPIC_BASE_URL`` and a profile's ``base_url`` for API requests.
-3. Its HTTP client ignores proxy and CA-bundle variables (``trust_env=False``), never
-   follows redirects, and sends through :class:`AnthropicOnlyTransport`, which refuses any
+3. Its HTTP client ignores proxy and CA-bundle variables (``trust_env=False``), follows no
+   redirect by default, and sends through :class:`AnthropicOnlyTransport`, which refuses any
    request that is not for https://api.anthropic.com:443 before a socket opens. Token
    refreshes for an ``ant auth login`` profile use :func:`token_http_client`, held to the
    same rule.
@@ -134,8 +134,8 @@ def _refuse_unless_mock(inner: object) -> None:
     Injecting a transport skips the DRAINCHECK_LLM opt-in and the CI refusal, so it is for
     tests only. A mock serves both sync and async clients. The check is on the type only, so
     a mock whose handler forwards to a real transport passes it (the URL and Host check,
-    :func:`_refuse`, still runs first), and the test suite's network guard is the layer that
-    stops such a handler.
+    :func:`_refuse`, still runs first), and the test suite's network guard, in
+    tests/conftest.py, is the layer that stops such a handler.
     """
     if not isinstance(inner, httpx2.MockTransport):
         raise UnsafeEnvironmentError(
@@ -163,8 +163,9 @@ def _refuse(request: httpx2.Request) -> None:
 class AnthropicOnlyTransport(httpx2.BaseTransport):
     """Sends a request only if it is for https://api.anthropic.com:443.
 
-    This transport is the boundary: every request and every redirect hop goes through it,
-    and the HTTP clients' ``follow_redirects=False`` is a second layer.
+    This transport is the boundary: every request and every redirect hop goes through it.
+    ``follow_redirects=False`` is a second layer by default: the SDK can turn redirects on for
+    one request, and this transport still checks each hop.
 
     `inner` is the transport that does the sending. By default it is a direct connection that
     ignores proxy and CA-bundle variables, which needs DRAINCHECK_LLM=1 (:class:`LLMNotEnabled`

@@ -62,11 +62,12 @@ def _list_price(input_usd: float, output_usd: float, *, long_context: Price | No
     )
 
 
-# List prices as of 2026-11, per million tokens. They give an estimate, not a bill.
+# List prices as of 2026-12, per million tokens. They give an estimate, not a bill.
 PRICES: dict[str, Price] = {
     "claude-fable-5-2": _list_price(8, 40),
     "claude-fable-5-1": _list_price(10, 50),
     "claude-fable-5": _list_price(10, 50),
+    "claude-opus-5-6": _list_price(4, 20),
     "claude-opus-5-5": _list_price(4, 20),
     "claude-opus-5": _list_price(5, 25),
     "claude-opus-4-8": _list_price(5, 25),

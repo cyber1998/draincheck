@@ -6,8 +6,8 @@ Every client here sends through an httpx2.MockTransport behind the egress guard,
 reaches the network and the host check always runs. Tests that turn DRAINCHECK_LLM on either
 inject mock transports (the network fixture puts a mock where a real transport would be
 built), or build real ones under the RealNetwork recorder (the real fixture) and close them
-without sending. Under every test, the no_network fixture refuses a send by a real
-transport, and a DNS lookup or a connection to a host that is not loopback.
+without sending. The network guard in tests/conftest.py is under every test too, and refuses
+a DNS lookup, a connection or a real transport's send to a host that is not loopback.
 """
 
 from __future__ import annotations
@@ -23,7 +23,6 @@ import atexit
 import dataclasses
 import importlib
 import inspect
-import ipaddress
 import json
 import logging
 import os
@@ -171,105 +170,6 @@ def forget_langsmith_settings() -> None:
     except ImportError:
         return
     langsmith_utils.get_env_var.cache_clear()
-
-
-def is_loopback(host: object) -> bool:
-    """Whether `host` is this machine: localhost, or a loopback address."""
-    if isinstance(host, bytes):
-        host = host.decode("ascii", "replace")
-    if not isinstance(host, str):
-        return False
-    if host.lower() == "localhost":
-        return True
-    try:
-        return ipaddress.ip_address(host.split("%", 1)[0]).is_loopback
-    except ValueError:
-        return False
-
-
-class NoNetwork:
-    """Refuses every way out of the machine, in-process: a send by a real httpx2 transport,
-    and a DNS lookup, socket.create_connection, connect or connect_ex for a host that is not
-    loopback. A refused call never reaches the OS.
-
-    A refusal fails the test where it happens. pytest's Failed is not an Exception, so the
-    SDK and httpx2 cannot take it for a connection error, or retry it. It is recorded too, and
-    fails the test at teardown, in case something swallowed it. The real fixture's recorder
-    takes over the sends and DNS lookups of the tests that use it.
-    """
-
-    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        self.refused: list[str] = []
-        getaddrinfo = socket.getaddrinfo
-        create_connection = socket.create_connection
-        connect = socket.socket.connect
-        connect_ex = socket.socket.connect_ex
-
-        def refuse(what: str) -> NoReturn:
-            self.refused.append(what)
-            pytest.fail(f"refused by the test module's network guard: {what}")
-
-        def send(transport: object, request: httpx2.Request) -> NoReturn:
-            refuse(f"{request.method} {request.url} on a real httpx2 transport")
-
-        async def send_async(transport: object, request: httpx2.Request) -> NoReturn:
-            send(transport, request)
-
-        def lookup(host: Any, *args: Any, **kwargs: Any) -> Any:
-            if host is not None and not is_loopback(host):
-                refuse(f"a DNS lookup of {host!r}")
-            return getaddrinfo(host, *args, **kwargs)
-
-        def open_connection(address: Any, *args: Any, **kwargs: Any) -> Any:
-            if not is_loopback(address[0]):
-                refuse(f"a connection to {address!r}")
-            return create_connection(address, *args, **kwargs)
-
-        def sock_connect(sock: socket.socket, address: Any) -> None:
-            if isinstance(address, tuple) and not is_loopback(address[0]):
-                refuse(f"a connection to {address!r}")
-            connect(sock, address)
-
-        def sock_connect_ex(sock: socket.socket, address: Any) -> int:
-            if isinstance(address, tuple) and not is_loopback(address[0]):
-                refuse(f"a connection to {address!r}")
-            return connect_ex(sock, address)
-
-        monkeypatch.setattr(httpx2.HTTPTransport, "handle_request", send)
-        monkeypatch.setattr(httpx2.AsyncHTTPTransport, "handle_async_request", send_async)
-        monkeypatch.setattr(socket, "getaddrinfo", lookup)
-        monkeypatch.setattr(socket, "create_connection", open_connection)
-        monkeypatch.setattr(socket.socket, "connect", sock_connect)
-        monkeypatch.setattr(socket.socket, "connect_ex", sock_connect_ex)
-
-
-@pytest.fixture(autouse=True)
-def no_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[NoNetwork]:
-    """No test in this module leaves the machine (see NoNetwork)."""
-    guard = NoNetwork(monkeypatch)
-    yield guard
-    assert guard.refused == [], "a test tried to leave the machine"
-
-
-def test_the_network_guard_refuses_what_would_leave_the_machine(no_network: NoNetwork) -> None:
-    pool = httpx2.HTTPTransport()  # builds a connection pool, and opens nothing
-    with socket.socket() as sock, socket.socket(socket.AF_INET6) as sock6:
-        for leave in (
-            lambda: pool.handle_request(httpx2.Request("POST", TOKEN_URL)),
-            lambda: socket.getaddrinfo("api.anthropic.com", 443),
-            lambda: socket.create_connection(("api.anthropic.com", 443)),
-            lambda: sock.connect(("192.0.2.1", 443)),  # TEST-NET-1: reserved, never routed
-            lambda: sock6.connect_ex(("2001:db8::1", 443)),  # the IPv6 documentation prefix
-        ):
-            with pytest.raises(pytest.fail.Exception, match="network guard"):
-                leave()
-    pool.close()
-    assert len(no_network.refused) == 5
-    no_network.refused.clear()  # refused as they should be, so the teardown check passes
-    # This machine stays reachable: a numeric lookup of a loopback address.
-    assert socket.getaddrinfo("127.0.0.1", 9, flags=socket.AI_NUMERICHOST)
-    assert all(is_loopback(host) for host in ("127.0.0.1", "::1", "localhost", b"127.0.0.2"))
-    assert not any(is_loopback(host) for host in ("api.anthropic.com", "192.0.2.1", None))
 
 
 class TestAShellThatTracesToLangSmith:
@@ -604,6 +504,27 @@ def test_a_redirect_is_not_followed(mode: str) -> None:
     assert recorder.urls == [MESSAGES_URL]
 
 
+@pytest.mark.parametrize("mode", MODES)
+def test_a_redirect_that_one_request_turns_on_is_still_checked(
+    guard_checks: list[str], mode: str
+) -> None:
+    elsewhere = "https://evil.example/v1/messages"
+    recorder = Recorder(lambda request: httpx2.Response(307, headers={"location": elsewhere}))
+    client = build(mode, recorder)
+
+    async def post() -> None:
+        sent = client.post(
+            "/v1/messages", cast_to=object, body={}, options={"follow_redirects": True}
+        )
+        if inspect.isawaitable(sent):
+            await sent
+
+    with pytest.raises(EgressBlockedError, match=r"evil\.example"):
+        asyncio.run(post())
+    assert guard_checks == [MESSAGES_URL, elsewhere]
+    assert recorder.urls == [MESSAGES_URL]
+
+
 # 4. Other destinations
 
 
@@ -799,6 +720,7 @@ def test_a_credentials_error_never_shows_a_variables_value(
     with pytest.raises(anthropic.CredentialsError, match="ant auth login") as caught:
         claude_client(transport=recorder.transport)
     assert f"left out: it may quote the value of {name}" in str(caught.value)
+    assert str(caught.value).endswith(". Run `ant auth status` to see why.)")
     assert KEY_LIKE not in chain_text(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
@@ -874,6 +796,26 @@ def test_a_refused_profile_closes_its_token_client(
     token_clients = TokenClients(Recorder().transport)
     with pytest.raises((UnsafeEnvironmentError, anthropic.CredentialsError)):
         credential_kwargs(token_clients.build)
+    assert token_clients.built == 1
+    assert token_clients.clients[0].is_closed
+
+
+@pytest.mark.parametrize("error", [PermissionError, KeyboardInterrupt])
+def test_any_other_error_closes_the_token_client_and_is_raised_as_it_is(
+    monkeypatch: pytest.MonkeyPatch, home: Path, error: type[BaseException]
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY")
+    write_profile(home)
+    failure = error("fake failure")
+
+    def fail(profile: object) -> NoReturn:
+        raise failure
+
+    monkeypatch.setattr(anthropic.CredentialsFile, "extra_headers", fail)
+    token_clients = TokenClients(Recorder().transport)
+    with pytest.raises(error) as caught:
+        credential_kwargs(token_clients.build)
+    assert caught.value is failure
     assert token_clients.built == 1
     assert token_clients.clients[0].is_closed
 
@@ -1577,6 +1519,31 @@ def bare_mock_client(mode: str, mock: httpx2.MockTransport) -> httpx2.Client | h
     return httpx2.AsyncClient(transport=mock, trust_env=False, follow_redirects=False)
 
 
+class UncheckedTransport(AnthropicOnlyTransport):
+    """A subclass of the guarded transport that skips its check."""
+
+    def handle_request(self, request: httpx2.Request) -> httpx2.Response:
+        return self._inner.handle_request(request)
+
+
+class AsyncUncheckedTransport(AsyncAnthropicOnlyTransport):
+    """The async twin of UncheckedTransport."""
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await self._inner.handle_async_request(request)
+
+
+def unchecked_client(mode: str, mock: httpx2.MockTransport) -> httpx2.Client | httpx2.AsyncClient:
+    """Settings like egress's, but on a subclass of the guarded transport."""
+    if mode == "sync":
+        return httpx2.Client(
+            transport=UncheckedTransport(mock), trust_env=False, follow_redirects=False
+        )
+    return httpx2.AsyncClient(
+        transport=AsyncUncheckedTransport(mock), trust_env=False, follow_redirects=False
+    )
+
+
 def without(attribute: str, http: httpx2.Client | httpx2.AsyncClient) -> object:
     """`http` without one of the private attributes that the structure check reads."""
     delattr(http, attribute)
@@ -1589,6 +1556,9 @@ WRONG_BUILDS: dict[str, Callable[[str, httpx2.MockTransport], dict[str, Any]]] =
     "no http_client": lambda mode, mock: {},
     "http_client=None": lambda mode, mock: {"http_client": None},
     "a bare mock": lambda mode, mock: {"http_client": bare_mock_client(mode, mock)},
+    "a subclass of the guarded transport": lambda mode, mock: {
+        "http_client": unchecked_client(mode, mock)
+    },
     "trust_env on": lambda mode, mock: {
         "http_client": http_client_like_egress(mode, mock, trust_env=True)
     },
@@ -1629,6 +1599,15 @@ WRONG_BUILDS: dict[str, Callable[[str, httpx2.MockTransport], dict[str, Any]]] =
         "http_client": guarded_http_client(mode, mock),
         "credentials": anthropic.CredentialsFile(
             profile="work", http_client=httpx2.Client(transport=mock)
+        ),
+    },
+    "credentials= on a subclass of the guarded transport": lambda mode, mock: {
+        "http_client": guarded_http_client(mode, mock),
+        "credentials": anthropic.CredentialsFile(
+            profile="work",
+            http_client=httpx2.Client(
+                transport=UncheckedTransport(mock), trust_env=False, follow_redirects=False
+            ),
         ),
     },
     "credentials= on a token client that follows redirects": lambda mode, mock: {
@@ -2169,6 +2148,9 @@ def test_settings_defaults() -> None:
     ("name", "value", "field", "expected"),
     [
         ("DRAINCHECK_LLM_MODEL", "claude-sonnet-5-5", "model", "claude-sonnet-5-5"),
+        ("DRAINCHECK_LLM_MODEL", " claude-opus-5-6 ", "model", "claude-opus-5-6"),
+        ("DRAINCHECK_LLM_MODEL", "claude-a.b-20261227", "model", "claude-a.b-20261227"),
+        ("DRAINCHECK_LLM_MODEL", "", "model", OPUS),
         ("DRAINCHECK_LLM_EFFORT", "xhigh", "effort", "xhigh"),
         ("DRAINCHECK_LLM_EFFORT", " Max ", "effort", "max"),
         ("DRAINCHECK_LLM_MAX_USD", "2.5", "max_usd", 2.5),
@@ -2191,6 +2173,13 @@ def test_every_effort_is_accepted(effort: str) -> None:
 @pytest.mark.parametrize(
     ("name", "value"),
     [
+        ("DRAINCHECK_LLM_MODEL", "opus"),
+        ("DRAINCHECK_LLM_MODEL", "claude-"),
+        ("DRAINCHECK_LLM_MODEL", "claude--5"),
+        ("DRAINCHECK_LLM_MODEL", "Claude-Opus-5-5"),
+        ("DRAINCHECK_LLM_MODEL", "claude-opus-5-5 sk-ant"),
+        ("DRAINCHECK_LLM_MODEL", "sk-ant-claude-opus-5-5"),
+        ("DRAINCHECK_LLM_MODEL", "claude-opus-5-5\nsk-ant"),
         ("DRAINCHECK_LLM_EFFORT", "extreme"),
         ("DRAINCHECK_LLM_EFFORT", "none"),
         ("DRAINCHECK_LLM_MAX_USD", "0"),
@@ -2210,8 +2199,22 @@ def test_bad_settings_name_the_variable(name: str, value: str) -> None:
         ClaudeSettings.from_env({name: value})
 
 
+def test_a_bad_model_is_told_what_a_model_id_looks_like() -> None:
+    with pytest.raises(ValueError, match="DRAINCHECK_LLM_MODEL") as caught:
+        ClaudeSettings.from_env({"DRAINCHECK_LLM_MODEL": KEY_LIKE})
+    assert str(caught.value) == (
+        "DRAINCHECK_LLM_MODEL must be a Claude model id, such as claude-opus-5-5"
+    )
+
+
 @pytest.mark.parametrize(
-    "name", ["DRAINCHECK_LLM_EFFORT", "DRAINCHECK_LLM_MAX_USD", "DRAINCHECK_LLM_TRIAL_SECONDS"]
+    "name",
+    [
+        "DRAINCHECK_LLM_MODEL",
+        "DRAINCHECK_LLM_EFFORT",
+        "DRAINCHECK_LLM_MAX_USD",
+        "DRAINCHECK_LLM_TRIAL_SECONDS",
+    ],
 )
 def test_a_bad_setting_is_never_shown(monkeypatch: pytest.MonkeyPatch, name: str) -> None:
     with pytest.raises(ValueError, match=name) as caught:
@@ -2648,7 +2651,8 @@ def test_an_unknown_model_is_priced_at_the_highest_prices() -> None:
     assert price_of("claude-next-9") == Price(
         input=10.0, output=50.0, cache_read=1.0, cache_write=20.0
     )
-    assert price_of(OPUS) == Price(input=4.0, output=20.0, cache_read=0.4, cache_write=8.0)
+    for model in ("claude-opus-5-6", "claude-opus-5-5"):
+        assert price_of(model) == Price(input=4.0, output=20.0, cache_read=0.4, cache_write=8.0)
 
 
 def test_dropped_thinking_and_refusals_are_recorded() -> None:

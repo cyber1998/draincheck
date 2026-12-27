@@ -169,7 +169,12 @@ def _warn_if_a_profile_is_shadowed() -> None:
 
 def _no_credentials(err: anthropic.CredentialsError) -> str:
     """Say how to sign in, with the SDK's reason unless the reason holds a URL, or may quote
-    the value of a variable: a key pasted into the wrong variable must not be printed."""
+    the value of a variable: a key pasted into the wrong variable must not be printed.
+
+    This covers only the errors raised while the client is built. The SDK reads the profile's
+    credentials file on the first request, and its errors there can still quote the profile's
+    name.
+    """
     reason = str(err)
     if "://" in reason:
         return f"{NO_CREDENTIALS} (The SDK's reason is left out: it holds a URL.)"
@@ -177,7 +182,7 @@ def _no_credentials(err: anthropic.CredentialsError) -> str:
     if quoted:
         return (
             f"{NO_CREDENTIALS} (The SDK's reason is left out: it may quote the value of "
-            f"{' or '.join(quoted)}.)"
+            f"{' or '.join(quoted)}. Run `ant auth status` to see why.)"
         )
     return f"{NO_CREDENTIALS} ({reason})"
 
@@ -351,13 +356,18 @@ def _is_guarded(
     counts, not only a proxy's: a request that a mount matches skips the transport.
     ``trust_env`` and ``follow_redirects`` are public. A redirect would go through the
     transport too, so redirects off is a second layer, as in egress.
+
+    The transport must be exactly `guard_type`: a subclass could override handle_request and
+    skip the check. The HTTP client may be a subclass of `http_type`, because
+    ``anthropic.DefaultHttpxClient``, which egress builds, is one. So a subclass of
+    ``httpx2.Client`` that overrides ``send`` is not caught.
     """
     if not isinstance(http_client, http_type):
         return False
     transport = getattr(http_client, "_transport", None)
     mounts = getattr(http_client, "_mounts", None)
     return (
-        isinstance(transport, guard_type)
+        type(transport) is guard_type
         and isinstance(mounts, Mapping)
         and len(mounts) == 0
         and http_client.trust_env is False

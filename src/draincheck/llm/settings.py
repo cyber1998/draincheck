@@ -14,6 +14,7 @@ from __future__ import annotations
 import copy
 import math
 import os
+import re
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import Any, Final
@@ -52,6 +53,11 @@ class ClaudeSettings:
         """
         defaults = cls()
         model = environ.get("DRAINCHECK_LLM_MODEL", "").strip() or defaults.model
+        # A key pasted here would be sent as the model, and the API's error would quote it.
+        if not re.fullmatch(r"claude-[a-z0-9][a-z0-9.-]*", model):
+            raise ValueError(
+                "DRAINCHECK_LLM_MODEL must be a Claude model id, such as claude-opus-5-5"
+            )
         effort = environ.get("DRAINCHECK_LLM_EFFORT", "").strip().lower() or defaults.effort
         if effort not in EFFORTS:
             raise ValueError(f"DRAINCHECK_LLM_EFFORT must be one of {', '.join(EFFORTS)}")

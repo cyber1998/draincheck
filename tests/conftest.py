@@ -2,6 +2,21 @@
 # Copyright 2026 The Draincheck Authors
 """Shared fixtures.
 
+No test leaves this machine, except one marked `llm`. The autouse no_network fixture refuses
+a DNS lookup, a connection or a send to a host that is not loopback, and a request to one on
+a real httpx2 transport, before the call reaches the OS. The test fails there, and again at
+teardown, in case something swallowed the failure. The guard works in this process, on
+Python's socket module and httpx2, while a test runs. So it does not see:
+
+- other processes: anvil (which reads a fork's state from its upstream node itself), a CLI
+  started as a subprocess, or a proxy on this machine that passes a request on;
+- code that calls the OS without Python's socket module, as a C extension can, or that kept
+  a lookup function of its own from before the test (``from socket import getaddrinfo``);
+- code that runs outside a test: at import, or in a fixture with a wider scope than one test.
+
+Tests marked `llm` call the real Claude API. They skip unless DRAINCHECK_LLM is 1, and fail if
+it is 1 in CI, where draincheck.llm never runs.
+
 Tests marked `anvil` skip when anvil is missing, unless DRAINCHECK_REQUIRE_ANVIL=1 (set in
 CI), where a missing anvil is a failure. A silent skip in CI would be a false pass.
 
@@ -19,12 +34,15 @@ from __future__ import annotations
 import importlib
 import importlib.util
 import os
-from collections.abc import Awaitable, Callable, Iterator
+import socket
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from types import ModuleType
 from typing import Any, NoReturn
 
 import pytest
 
 from draincheck.fork import AnvilProcess, find_anvil, fork_url_from_env
+from tests.offline import is_loopback
 
 # Where web3 looks up its CCIP read handlers: Eth.call and AsyncEth.call use the names their
 # modules imported, and contract calls go through eth.call. The other two are where the
@@ -137,6 +155,120 @@ def _no_langsmith_tracing(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     _clear_langsmith_env_cache()  # monkeypatch puts the variables back next
 
 
+def _on_this_machine(host: object) -> bool:
+    """True for localhost or a loopback address. Any other name would be looked up."""
+    if isinstance(host, bytes):
+        host = host.decode("ascii", "replace")
+    return isinstance(host, str) and is_loopback(host.lower())
+
+
+def _peer(sock: socket.socket, address: Any) -> object:
+    """The host in `address`, for a socket like `sock`, or None on a Unix socket."""
+    if sock.family == getattr(socket, "AF_UNIX", None):
+        return None
+    if sock.family in (socket.AF_INET, socket.AF_INET6):
+        return address[0]
+    return f"{address!r}, on a socket of family {int(sock.family)}"  # no host: refused
+
+
+class NoNetwork:
+    """Refuses every way off this machine through Python's socket module or httpx2: a DNS
+    lookup, a connection or a send to a host that is not loopback, and a request to one on a
+    real httpx2 transport. Loopback and Unix sockets pass. A refused call never reaches the OS.
+
+    DNS is guarded on purpose: a lookup is the first thing that leaves a machine. An httpx2
+    request is judged by the host in its URL, so it is refused even if a proxy on this machine
+    would carry it.
+
+    A refusal fails the test where it happens. pytest's Failed is not an Exception, so a
+    library cannot take it for a connection error, or retry it. It is recorded too, and fails
+    the test at teardown, in case something swallowed it, such as another thread.
+
+    The guard wraps what is installed when it is built. A test's own patches of the same
+    functions, record_traffic's in tests/offline.py for one, go on top of it and run first.
+    """
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.refused: list[str] = []
+        self.on = False
+        monkeypatch.setattr(self, "on", True)  # False again once `monkeypatch` is undone
+
+        def guard(owner: ModuleType | type, name: str, host_of: Callable[..., object]) -> None:
+            """Refuse a call to `owner`'s `name` for a host that is not this machine.
+
+            `host_of` is given the call's arguments, and returns None if they name no host.
+            """
+            real = getattr(owner, name)
+
+            def guarded(*args: Any, **kwargs: Any) -> Any:
+                host = host_of(*args, **kwargs)
+                if host is not None and not _on_this_machine(host):
+                    what = f"{owner.__name__}.{name} to {host!r}"
+                    self.refused.append(what)
+                    pytest.fail(f"refused by the network guard in tests/conftest.py: {what}")
+                return real(*args, **kwargs)
+
+            monkeypatch.setattr(owner, name, guarded)
+
+        guard(socket, "getaddrinfo", lambda host, *args, **kwargs: host)
+        for name in ("gethostbyname", "gethostbyname_ex", "gethostbyaddr"):
+            guard(socket, name, lambda host: host)
+        guard(socket, "getnameinfo", lambda address, flags: address[0])
+        guard(socket, "create_connection", lambda address, *args, **kwargs: address[0])
+        guard(socket.socket, "connect", _peer)
+        guard(socket.socket, "connect_ex", _peer)
+        # sendto(data, address) or sendto(data, flags, address).
+        guard(socket.socket, "sendto", lambda sock, data, *args: _peer(sock, args[-1]))
+        if hasattr(socket.socket, "sendmsg"):  # not on Windows
+            # sendmsg(buffers, ancdata, flags, address). With no address, the data goes to the
+            # peer that the socket's connect was checked for.
+            guard(
+                socket.socket,
+                "sendmsg",
+                lambda sock, buffers, ancdata=(), flags=0, address=None: (
+                    None if address is None else _peer(sock, address)
+                ),
+            )
+        try:
+            import httpx2
+        except ImportError:  # it comes with draincheck[mcp] and draincheck[claude]
+            return
+        guard(httpx2.HTTPTransport, "handle_request", lambda _, request: request.url.host)
+        guard(
+            httpx2.AsyncHTTPTransport, "handle_async_request", lambda _, request: request.url.host
+        )
+
+
+@pytest.fixture(autouse=True)
+def no_network(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[NoNetwork | None]:
+    """No test leaves this machine (see NoNetwork). A test marked llm may: it has no guard."""
+    if request.node.get_closest_marker("llm") is not None:
+        yield None
+        return
+    guard = NoNetwork(monkeypatch)
+    yield guard
+    if guard.refused:
+        pytest.fail(f"the test tried to leave this machine: {guard.refused}")
+    if not guard.on:
+        pytest.fail("the test took the network guard off, with monkeypatch.undo()")
+
+
+def _require_llm(environ: Mapping[str, str]) -> None:
+    """Skip a test marked llm unless DRAINCHECK_LLM is 1, and fail it if it is 1 in CI.
+
+    CI and GITHUB_ACTIONS are read as draincheck.llm.egress reads them: "", "0", "false" and
+    "no" do not count. The rule is repeated here because the claude extra may be missing; a
+    test in tests/test_conftest.py checks that the two agree.
+    """
+    if environ.get("DRAINCHECK_LLM") != "1":
+        pytest.skip("DRAINCHECK_LLM is not 1: this test calls the real Claude API")
+    for name in ("CI", "GITHUB_ACTIONS"):
+        if environ.get(name, "").strip().lower() not in {"", "0", "false", "no"}:
+            pytest.fail(f"DRAINCHECK_LLM is 1 and {name} is set: tests marked llm never run in CI")
+
+
 def _require_anvil() -> None:
     if find_anvil() is None:
         if os.environ.get("DRAINCHECK_REQUIRE_ANVIL") == "1":
@@ -145,6 +277,9 @@ def _require_anvil() -> None:
 
 
 def pytest_runtest_setup(item: pytest.Item) -> None:
+    # First, so that a skipped llm test costs nothing.
+    if item.get_closest_marker("llm") is not None:
+        _require_llm(os.environ)
     # The marker itself enforces the rule, also for tests that start anvil indirectly.
     if item.get_closest_marker("anvil") is not None:
         _require_anvil()
