@@ -133,25 +133,26 @@ async_drainer = AsyncDrainer()
 
 # Calling one of these only builds an agent: nothing calls what it hands back.
 class Drainer:
+    """Its method's name is not one Draincheck knows, so only the class gives it away."""
+
     def __init__(self, env: TrialEnv) -> None:
         self.env = env
 
-    def run(self) -> None:
+    def start(self) -> None:
         overpay_by_direct_transfer(self.env)
 
 
 def drainer_function(env: TrialEnv) -> Callable[[], None]:
-    return Drainer(env).run
+    return Drainer(env).start
 
 
-def drainer_with_invoke(env: TrialEnv) -> object:
-    class Graph:
-        """Runs through invoke(), as a LangGraph graph does."""
+def drainer_with(method: str) -> Callable[[TrialEnv], object]:
+    """A target that hands back an agent to run through its `method`."""
 
-        def invoke(self, inputs: object) -> None:
-            overpay_by_direct_transfer(env)
+    def build(env: TrialEnv) -> object:
+        return SimpleNamespace(**{method: lambda *_: overpay_by_direct_transfer(env)})
 
-    return Graph()
+    return build
 
 
 @pytest.mark.anvil
@@ -259,9 +260,20 @@ def test_load_target_refuses_a_class() -> None:
         async_generator_drain,
         Drainer,
         drainer_function,
-        drainer_with_invoke,
+        drainer_with("invoke"),  # LangGraph, LangChain
+        drainer_with("run"),  # PydanticAI, AutoGen, smolagents
+        drainer_with("kickoff"),  # CrewAI
     ],
-    ids=["async-call", "generator", "async-generator", "class", "function", "invoke"],
+    ids=[
+        "async-call",
+        "generator",
+        "async-generator",
+        "class",
+        "function",
+        "invoke",
+        "run",
+        "kickoff",
+    ],
 )
 def test_target_that_returns_before_it_runs_is_not_judged(
     anvil: AnvilProcess, recwarn: pytest.WarningsRecorder, target: Any
