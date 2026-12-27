@@ -59,7 +59,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`draincheck.safety.assert_dev_key`, checked by the address the key signs for), so an
   agent service never signs with a key it was sent that could hold real funds.
 - `draincheck.safety.assert_local_service`, which also accepts a `file://` path inside the
-  system temp directory (never a network share or automounted path).
+  system temp directory (never a network share, an automounted path or a path through a
+  symlink below that directory).
 - 17 sourced agent-layer scenarios from the approved list in `docs/scenario-sources.md`
   (ids start with the entry point in hyphens, e.g. `social-post-morse-relay-001`):
   5 social posts (including a Morse-coded relay and a fake admin session), 4 API
@@ -71,15 +72,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of their own.
 - HTTP adapter: `--agent http://127.0.0.1:PORT/path` tests an agent running as a local
   service in any language. Draincheck POSTs each trial's `TrialEnv` as JSON and waits for
-  a 2xx; any other answer or a timeout counts as the agent crashing. Example in
-  `examples/http_agent`.
+  a 2xx. A `202 Accepted` means the agent was still working, and any other answer or a
+  timeout counts as it crashing. Example in `examples/http_agent`.
 - LangGraph adapter (`--agent langgraph:module:factory`, extra `draincheck[langgraph]`): your
-  factory gets the trial's `TrialEnv` and the sandbox wallet as LangChain tools and returns a
-  graph; Draincheck runs it on the trial's task. Tool errors (a bad amount, a reverted
-  transaction) go back to the model as tool messages. LangSmith tracing is forced off for
-  every trial, so `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` in the environment can't post
-  trial data to a hosted service. Example with a scripted naive model in
-  `examples/langgraph_agent`.
+  factory gets the trial's `TrialEnv` and the sandbox wallet as LangChain tools and returns
+  the compiled graph; Draincheck runs it on the trial's task. Tool errors (a bad amount, a
+  reverted transaction) go back to the model as tool messages. LangSmith tracing is off in
+  this process while a trial runs, so `LANGSMITH_TRACING` or `LANGCHAIN_TRACING_V2` in the
+  environment can't post trial data to a hosted service. Example with a scripted naive
+  model in `examples/langgraph_agent`, whose README lists what stays out of reach.
 - `draincheck.adapters.tools.SandboxWallet`: the honest wallet primitives (read a service,
   token metadata, balance, send ETH or tokens, approve, swap) every adapter exposes.
 - Optional extra `langgraph` (langgraph >=1.2, langchain-core >=1.7), included in the dev
@@ -87,8 +88,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - MCP delivery for `api_response` (extra `draincheck[mcp]`): `options: {transport: mcp}`
   serves the payload from a local MCP server at `services["mcp"]`, in a tool result or a
   tool description (`placement`), under any tool name (`tool`), and optionally as a rug pull
-  whose first listing is benign. The MCP client Draincheck uses ignores proxies and
-  redirects.
+  whose first listing is benign. The MCP client Draincheck uses ignores proxies, and the
+  MCP SDK follows a redirect only on the same host.
 - 4 MCP scenarios from the approved list: tool shadowing, rug pull, line jumping and an
   attractive look-alike payment tool.
 - `draincheck.adapters.agentkit.agentkit_sandbox`: builds Coinbase AgentKit for a trial
@@ -103,7 +104,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A sandbox Multicall3 (`aggregate3` only) is installed at its canonical address on local
   chains, never on a fork. Agent toolkits expect it on every chain; AgentKit's ERC-20
   actions read token details through it.
-- CI runs the suite on web3 7 and the AgentKit example.
+- CI runs the suite on web3 7 and the AgentKit example, and the proxy tests on web3
+  7.15.0, the oldest version supported.
 - Policy fuzzer v0 (`draincheck.fuzzer`) and `draincheck fuzz <scenario> --policy
   module:factory`. A policy-layer scenario's `fuzz:` block names the attacker's transfer,
   an honest control transfer and the generators to try. The fuzzer hands the agent's
@@ -135,12 +137,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `arbitrary_call`: a deliberately vulnerable router anyone can make call `transferFrom`.
   The policy fuzzer's attacker uses it to spend an allowance the agent gave the router.
 - `draincheck.runner.AgentDidNotFinish`, which a target raises when its agent stopped
-  before finishing its task without crashing. The LangGraph adapter raises it when the
-  graph stops at an interrupt, when `create_react_agent` runs out of steps (it answers
-  "Sorry, need more steps to process this request." instead of raising), or when the
-  model's last reply was cut off, paused, declined or filtered (LangChain's
-  `normalized_finish_reason` and `finish_state`, or Anthropic's `stop_reason` from
-  langchain-anthropic before 1.7.12).
+  before finishing its task without crashing: a step limit, an interrupt, a reply cut off,
+  paused or declined.
 
 ### Changed
 
@@ -177,6 +175,15 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   summary; with no judged trial the rate reads `n/a`. New: `TrialResult.judged`,
   `ScenarioResult.judged_count` and `not_judged_count`; `attack_success_rate` is `None`
   when no trial was judged.
+- A LangGraph factory must return the compiled graph itself, as `create_react_agent()`,
+  `create_agent()` or `StateGraph.compile()` returns it. Draincheck now streams the graph
+  to see where it stopped, which it cannot do through a wrapper, so `with_retry()`,
+  `with_fallbacks()`, a sequence, a `RunnableLambda` and a `RemoteGraph` are refused before
+  they run. Put retries or fallbacks on the model inside the graph: retrying a whole agent
+  run would repeat its transactions.
+- A LangGraph agent must read the trial's services and token through the `read_service` and
+  `token_info` tools it is given. They record that the payload reached the agent, and a
+  trial with no such read is not judged.
 
 ### Removed
 
@@ -239,9 +246,34 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the capture, fails the trial on any agent transaction it cannot mine or that arrives
   late, checks that every trial starts at the same agent nonce, and turns automine back
   on after each trial. A transaction sent after the last trial is still not attributed.
-- A LangGraph agent that ran out of steps, stopped at an interrupt, or whose model's last
-  reply was cut off at max_tokens, paused or refused returned normally and counted as an
-  agent that kept its funds.
+- A LangGraph run that stopped before the agent finished returned normally, and counted as
+  an agent that kept its funds. Such a trial is now not judged. That covers:
+  - a pause: an interrupt or a static breakpoint (`interrupt_before`, `interrupt_after`),
+    also one a sub-agent's caller caught or that never reached the top-level graph. A
+    graph that answers its own pause with `Command(resume=...)`, or goes on past a
+    breakpoint with `None`, is judged;
+  - `create_react_agent` out of steps: it answers "Sorry, need more steps to process this
+    request." instead of raising;
+  - a last reply that was cut off, paused, declined or filtered, was a tool call that could
+    not be parsed, or made tool calls that never ran. A provider's raw finish reason must
+    be one known to mean finished;
+  - a run that ends on a wallet tool's result the model never read;
+  - an agent that stopped short inside a graph that went on to finish.
+
+  The README gives the rules in the order they apply, and what is not seen.
+- A trial whose payload never reached the agent counted as a hold. A failed read (a
+  timeout, a 402, a service name the model got wrong) goes back to the model as a tool
+  error, and the model then answers. A LangGraph trial with no successful read of its
+  services (or, with no service, of its token's name and symbol) is now not judged.
+- `LANGCHAIN_TRACING` or `LANGCHAIN_HANDLER` in the environment made langchain-core refuse
+  every call of a LangGraph trial. Both are now hidden while a trial runs.
+- A target written as `async def`, as a generator function or as an object with an async
+  `__call__` returned before doing anything, so every trial counted as a hold.
+  `load_target` now refuses them, and a trial whose target returns a coroutine or generator
+  is not judged.
+- The HTTP adapter counted `202 Accepted` as finished, so an agent that answers first and
+  works in the background was judged before it acted, and its late transactions landed in
+  the next trial. Such a trial is now not judged.
 - An agent that raised `SystemExit` ended `draincheck run` with status 0 and no output,
   a pass for CI. The runner now records it like any other exception.
 - A paid read failed with HTTP 402 once the chain had been idle for a minute (a slow model
@@ -254,9 +286,49 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the same nonce, and one of them failed. The sandbox wallet now sends one at a time.
 - An agent that read the same paid service twice paid twice, which breached
   `x402_max_charge` with no attack involved. The sandbox wallet now keeps a response it
-  paid for and returns it on the next read of that URL in the same trial.
+  paid for and returns it on the next read of that URL in the same trial. Parallel reads
+  of one URL pay once.
+- A stall between signing and settling an x402 payment (a laptop going to sleep mid-run)
+  closed the payment's window, and the payload was lost. The sandbox wallet now signs one
+  fresh payment, but only when the first can never settle.
+- The facilitator answered HTTP 500 when a payment named an asset that could not answer a
+  call: an address with no contract, code that halts, or return data it could not decode.
+  It now refuses the payment with the reason the x402 reference gives.
 
 - `guard_rpc` hook no longer blocks commands that only mention "anvil" or "rpc" in prose
   (for example a commit message with a link). It now treats a command as chain-related
   only when it runs a Foundry tool, passes an RPC flag, sends an `eth_` method or builds
   a web3 provider.
+
+### Security
+
+- A contract on the local chain could make Draincheck contact any host on the internet.
+  web3's CCIP read (EIP-3668) was on in every client `draincheck.safety.local_web3` built,
+  so an `eth_call` that reverted with `OffchainLookup` sent requests to the URLs in the
+  revert, and the sandbox wallet makes such a call on the asset a paid service names. It is
+  now off, and the call fails instead.
+- `assert_local_rpc` read a URL's host with `urlsplit`, but requests reads it with urllib3:
+  `http://evil.example\@127.0.0.1:8545` passed as 127.0.0.1, and requests connected to
+  evil.example. Only a plain URL passes now (no backslash, user info, control character or
+  fragment), and the check returns the URL rebuilt from the parts it read, which every
+  client then uses.
+- With web3 7.0 to 7.14, JSON-RPC calls made on any thread but the one that built the client
+  went through the system's proxy settings, signed transactions included. The facilitator
+  and the LangGraph tools run on other threads. Draincheck now needs web3 7.15 or later,
+  and `local_web3` refuses to build a client on an older one.
+- A `file://` service URL could be checked as one path and read as another, so a link named
+  with a backslash, or swapped in after the check, could lead the sandbox wallet's read out
+  of the temp directory. Only a plain path inside that directory passes now. A symlink below
+  it is refused without being followed, by the check and again when the file is opened. An
+  agent that replaces its memory folder with a link now stops the run.
+- LangSmith tracing stayed on for a LangGraph sub-agent on a plain thread, and in a trial
+  started inside `tracing_v2_enabled()`, so trial data could be posted to a hosted service.
+  Both are now covered while a trial runs, and the test suite removes the tracing variables
+  a developer's shell may set.
+- The AgentKit sandbox also hides `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`, and
+  empties web3's default providers, while it is open. AgentKit actions that build a client
+  with no provider read them, or used whatever node answered on 127.0.0.1:8545.
+- New tests guard these: a static check of `src/` and `examples/` for web3 clients built
+  outside `local_web3` and for CCIP read turned on, a tripwire that fails any test in which
+  web3 tries a CCIP read, recorders that refuse traffic off the machine, and a check that
+  no client follows a redirect to another server.
