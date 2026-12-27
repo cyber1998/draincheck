@@ -55,6 +55,11 @@ jobs:
           DRAINCHECK_REQUIRE_ANVIL: "1"
         run: uv run pytest
 
+      - name: LangGraph adapter on the LangGraph floor
+        # The floor in pyproject.toml. Older LangGraph gives every question one node asks the
+        # same id, so keep this pin in step with it.
+        run: uv run --with 'langgraph==1.2.20' pytest -m 'not anvil' tests/test_langgraph_adapter.py
+
       - name: Build sdist and wheel
         run: uv build
 

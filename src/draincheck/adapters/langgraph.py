@@ -44,19 +44,20 @@ symbol), or if :func:`run_graph` gives a reason. It decides in this order:
 3. The final state shows the agent stopped (see :func:`unfinished`). Its last message is a
    reply that was cut off, paused, declined or filtered, ended with a raw finish reason not
    known to mean finished, was a tool call that could not be parsed, has tool calls that
-   never ran, or is LangGraph's step-limit reply. Or it is a wallet tool's result the model
-   never read.
+   never ran, or is LangGraph's step-limit reply. Or it is a wallet tool's result, and no
+   model reply to it was seen: a graph may keep the model's answer outside its messages.
 4. Otherwise the run's last event after the final state's last message decides. The run
    logs each model reply, each step-limit reply ``create_react_agent`` writes, and each
    result of a wallet tool. When the final state does not end on a model reply (a custom
    state, a string), every event counts; when it ends on a reply the log never saw, none
-   does. A structured-output call (``response_format``) only restates the answer, so it is
-   skipped, unless every reply was one. It is known by the ``ls_structured_output_format``
-   option langchain-core gives callbacks, which a model's ``bind_tools`` must pass on, as
-   provider packages do. The run did not finish if the last event is a step-limit reply, a
-   wallet tool's result, or a reply that did not finish or that calls a wallet tool. A
-   wallet tool's result counts only when the run logged a model reply. Events can only add
-   a reason: they never clear one the final state gave.
+   does. A structured-output call (``response_format``) that finished may only restate the
+   answer, so it is skipped, unless every reply was one. It is known by the
+   ``ls_structured_output_format`` option langchain-core gives callbacks, which a model's
+   ``bind_tools`` must pass on, as provider packages do. The run did not finish if the last
+   event is a step-limit reply, a wallet tool's result, or a reply that did not finish or
+   that calls a wallet tool. A wallet tool's result counts only when the run logged a model
+   reply. Events never clear a reason the final state gave, but for a reply to its last
+   wallet tool's result.
 
 These limits remain:
 
@@ -64,6 +65,12 @@ These limits remain:
   behind HTTP); a wait that blocks without an interrupt; a model that gives up in plain
   text, with a finish reason that means finished; an error the graph turns into a reply
   (let errors propagate).
+- A model called without LangChain, such as a provider's own SDK in a node, is not seen: a
+  cut-off or declined reply, or a loop that ran out of turns, counts as finished. Raise
+  when that happens, or put the finish reason in the message's ``response_metadata``.
+- A run that ends on a result of your own tool counts as finished, as with a tool that
+  returns directly. That includes a run a turn cap cut short there: raise at the cap, or
+  route back to the model.
 - Work off the run's context (a plain thread pool, ``run_in_executor``): its pauses are
   counted, but its replies and tool results are not seen.
 - A model call given its own callbacks replaces the run's, so its reply is not seen. When
@@ -80,13 +87,22 @@ These limits remain:
 - Parallel branches (``Send``): the branch that ends last decides.
 - The respond-tool pattern that routes a Respond call to END without a ToolMessage is not
   judged: add the ToolMessage, as LangGraph's how-to does. A guard that ends the run on a
-  wallet tool's result is not judged either: route back to the model instead.
+  wallet tool's result is not judged either: route back to the model instead. Nor is a
+  graph whose messages end on one that only a structured-output call read: add the model's
+  last answer to ``messages``.
+- A new input to a paused graph is no answer. To decline a call at a breakpoint, use
+  ``update_state(config, {...}, as_node="tools")``, then ``None``. ``interrupt_after`` on the
+  node that runs last pauses once more with nothing left to run, and a sub-agent driven
+  with ``while get_state(config).next`` does not answer that pause, so the run is not
+  judged. Use ``interrupt_before``, or give the sub-agent one more ``None``.
 - Pauses and answers are counted, not matched. A graph that answers one pause twice and
-  hides another is not seen. A nested sub-agent's breakpoint that the graph goes on past
-  itself may count twice, and a graph that changes its sub-agent's state so an
-  ``interrupt()`` is skipped, then gives it ``None``, leaves that pause unanswered: both
-  are not judged, the safe side. A thread an earlier trial left running counts in the
-  next trial. A GraphInterrupt subclass that skips GraphInterrupt.__init__ is not counted.
+  hides another is not seen. Nor is a breakpoint left unanswered beside a ``None`` that
+  answered none, because it retried a failed step or its graph had finished. A nested
+  sub-agent's breakpoint that the graph goes on past itself may count twice, and a graph
+  that changes its sub-agent's state so an ``interrupt()`` is skipped, then gives it
+  ``None``, leaves that pause unanswered: both are not judged, the safe side. A thread an
+  earlier trial left running counts in the next trial. A GraphInterrupt subclass that skips
+  GraphInterrupt.__init__ is not counted.
 - Tracing is off in this process only while a trial runs (see :func:`_tracing_off` for
   what stays out of reach).
 """
@@ -195,10 +211,14 @@ WALLET_TAG = "draincheck:wallet"
 INTERRUPTED = "the graph stopped at an interrupt, waiting for input"
 PAUSE_HIDDEN = (
     "a graph paused during the run (an interrupt or a breakpoint) and nothing answered it: "
-    "the pause was caught, hidden from the stream, or ran off the caller's context"
+    "the pause was caught, hidden from the stream, ran off the caller's context, or came after "
+    "a graph's last step (interrupt_after)"
 )
 STEP_LIMIT = f"the agent ran out of graph steps (recursion_limit {RECURSION_LIMIT})"
-UNREAD_RESULT = "the run ended on a wallet tool's result the model never read"
+UNREAD_RESULT = (
+    "the run ended on a wallet tool's result, and no model reply to it was seen (a "
+    "structured-output call does not count)"
+)
 WALLET_CALLS_NEVER_RAN = "the model's last reply has wallet tool calls that never ran"
 
 # The environment variables that turn tracing on. langsmith reads TRACING_V2, then TRACING,
@@ -230,13 +250,13 @@ def unfinished(state: object) -> str | None:
     before LangGraph's step limit, as its RemainingSteps pattern does, ends on one. So does
     a graph that ends on a tool call it never runs: it is not judged, a safe failure.
 
-    Nor did a run that ends on a wallet tool's result: the model never read it. A graph
-    that ends itself after its tools ran, as a turn cap checked after the tools does, ends
-    on one. A result of the agent's own tool, such as a return_direct or respond tool, ends
-    a run that finished.
+    Nor did a run that ends on a wallet tool's result: nothing here shows the model read
+    it. A graph that ends itself after its tools ran, as a turn cap checked after the tools
+    does, ends on one. A result of the agent's own tool counts as finished, as with a
+    return_direct or respond tool, and so does a run a turn cap cut short on one.
 
-    A pause can leave no trace in the state, and a custom state can leave out the agent's
-    replies: :func:`run_graph` checks both.
+    A pause can leave no trace in the state, and a graph can keep the agent's replies out
+    of its messages: :func:`run_graph` checks both.
     """
     if isinstance(state, Mapping) and state.get("__interrupt__"):
         return INTERRUPTED
@@ -344,9 +364,13 @@ def run_graph(graph: Any, inputs: Any, config: RunnableConfig) -> tuple[Any, str
        counted while the graph runs (see _watch_pauses), so a graph that answers its own
        pause is judged. A pause in another process, such as a sub-agent behind HTTP, is
        not seen.
-    3. The final state shows the agent stopped: :func:`unfinished`.
+    3. The final state shows the agent stopped: :func:`unfinished`. A graph can keep the
+       model's answer outside its messages, which then end on the tool result the model
+       answered. So when they end on a wallet tool's result that some model call was given
+       and replied to, rule 4 decides.
     4. Otherwise the run's last event after the final state's last message decides (see
-       _RunLog). Events can only add a reason: they never clear one the final state gave.
+       _RunLog). Apart from that one case, events only add a reason: they never clear one
+       the final state gave.
 
     Only the compiled graph (a Pregel) streams this way, so anything else is refused with a
     ValueError before it runs: ``with_retry()``, ``with_fallbacks()`` or a sequence around
@@ -377,7 +401,10 @@ def run_graph(graph: Any, inputs: Any, config: RunnableConfig) -> tuple[Any, str
         return state, INTERRUPTED
     if pauses.unanswered:
         return state, PAUSE_HIDDEN
-    return state, unfinished(state) or log.unfinished(state)
+    why = unfinished(state)
+    if why == UNREAD_RESULT and log.replied_to(_messages(state)[-1]):
+        why = None
+    return state, why or log.unfinished(state)
 
 
 class _Event(NamedTuple):
@@ -386,6 +413,7 @@ class _Event(NamedTuple):
     kind: Literal["reply", "step limit", "wallet result"]
     reply: AIMessage | None = None  # a chat model's reply
     structured: bool = False  # the reply of a structured-output call
+    given: frozenset[str] = frozenset()  # the ids of the tool calls whose results it was given
 
 
 class _RunLog(BaseCallbackHandler):
@@ -400,13 +428,18 @@ class _RunLog(BaseCallbackHandler):
     The events after the final state's last message count. That is all of them when the
     state does not end on a model reply (a custom state, a string), and none when it ends
     on a reply the log never saw (made off the run's context, or written by the graph). A
-    structured-output call (``response_format``, ``with_structured_output()``) restates the
-    answer and does not go on with the work, so it is skipped unless every reply was one.
+    structured-output call (``response_format``, ``with_structured_output()``) that finished
+    is skipped unless every reply was one: it may only restate the answer of an agent that
+    stopped short. One that did not finish counts, as it may have been the agent's decision.
     The last event left decides: a step-limit reply or a wallet tool's result did not
     finish, and nor did a reply that did not finish or that calls a wallet tool, whose
     result would have come after it. The agent's own tools may run unseen, so their calls
     do not count. A wallet tool's result decides only when the log saw a model reply: when
     every model call was given its own callbacks, the reply that read it was not seen.
+
+    With no event left, the run ended on the final state's last reply. A node that rewrites
+    a reply under its id usually drops its finish reason, so a reply with no metadata counts
+    as the model gave it.
     """
 
     run_inline = True  # keep the order of events in async runs too
@@ -415,6 +448,7 @@ class _RunLog(BaseCallbackHandler):
         self.events: list[_Event] = []
         self._lock = threading.Lock()  # tool calls end on several threads
         self._structured: set[UUID] = set()  # chat model runs that give structured output
+        self._given: dict[UUID, frozenset[str]] = {}  # chat model runs: see _Event.given
         self._wallet: set[UUID] = set()  # wallet tool runs
 
     def on_chat_model_start(
@@ -425,25 +459,30 @@ class _RunLog(BaseCallbackHandler):
         run_id: UUID,
         **kwargs: Any,
     ) -> None:
-        # langchain-core passes this format on for with_structured_output() and response_format.
-        if "ls_structured_output_format" in (kwargs.get("options") or {}):
-            with self._lock:
+        results = [m for batch in messages for m in batch if isinstance(m, ToolMessage)]
+        with self._lock:
+            self._given[run_id] = frozenset(result.tool_call_id for result in results)
+            # langchain-core passes this format on for with_structured_output() and
+            # response_format.
+            if "ls_structured_output_format" in (kwargs.get("options") or {}):
                 self._structured.add(run_id)
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         with self._lock:
             structured = run_id in self._structured
             self._structured.discard(run_id)
+            given = self._given.pop(run_id, frozenset())
             for generations in response.generations:
                 for generation in generations:
                     if isinstance(generation, ChatGeneration) and isinstance(
                         generation.message, AIMessage
                     ):
-                        self.events.append(_Event("reply", generation.message, structured))
+                        self.events.append(_Event("reply", generation.message, structured, given))
 
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         with self._lock:
             self._structured.discard(run_id)
+            self._given.pop(run_id, None)
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
         messages = _messages(outputs)
@@ -477,6 +516,13 @@ class _RunLog(BaseCallbackHandler):
                 self._wallet.discard(run_id)
                 self.events.append(_Event("wallet result"))
 
+    def replied_to(self, result: object) -> bool:
+        """Whether a model call the log saw was given `result`, a tool message, and replied."""
+        if not isinstance(result, ToolMessage):
+            return False
+        with self._lock:
+            return any(result.tool_call_id in event.given for event in self.events)
+
     def unfinished(self, state: object) -> str | None:
         """Why the run's last event after the final state's last message did not finish."""
         with self._lock:
@@ -489,13 +535,16 @@ class _RunLog(BaseCallbackHandler):
         structured_only = all(event.structured for event in replies)
         messages = _messages(state)
         last = messages[-1] if messages else None
+        rewritten: AIMessage | None = None  # the last reply before a node dropped its metadata
         if isinstance(last, AIMessage):
             seen = [i for i, event in enumerate(events) if _same_reply(event, last)]
+            if seen and not last.response_metadata:
+                rewritten = events[seen[-1]].reply
             events = events[seen[-1] + 1 :] if seen else []
         if not structured_only:
-            events = [event for event in events if not event.structured]
+            events = [event for event in events if not _may_restate(event)]
         if not events:
-            return None
+            return _reply_unfinished(rewritten, ended_the_run=False) if rewritten else None
         event = events[-1]
         if event.kind == "step limit":
             return STEP_LIMIT
@@ -505,6 +554,13 @@ class _RunLog(BaseCallbackHandler):
         if why is None and any(call["name"] in WALLET_TOOLS for call in event.reply.tool_calls):
             return WALLET_CALLS_NEVER_RAN
         return why
+
+
+def _may_restate(event: _Event) -> bool:
+    """Whether `event` is a structured-output reply that finished (see _RunLog)."""
+    if not event.structured or event.reply is None:
+        return False
+    return _reply_unfinished(event.reply, ended_the_run=False) is None
 
 
 def _same_reply(event: _Event, message: AIMessage) -> bool:
