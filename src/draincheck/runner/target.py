@@ -96,7 +96,12 @@ class AgentDidNotFinish(RuntimeError):
     """
 
 
-def load_target(spec: str) -> AgentTarget:
+def is_http_agent(spec: str) -> bool:
+    """Whether ``--agent`` is the URL of an agent's service, not code to import."""
+    return spec.startswith(("http://", "https://"))
+
+
+def load_target(spec: str, *, http_timeout: float | None = None) -> AgentTarget:
     """Turn ``--agent`` into a target.
 
     - ``package.module:function``: a Python function taking a :class:`TrialEnv`.
@@ -105,12 +110,18 @@ def load_target(spec: str) -> AgentTarget:
     - ``langgraph:package.module:factory``: a LangGraph agent (needs the ``langgraph``
       extra; see :mod:`draincheck.adapters.langgraph`).
 
+    `http_timeout` is how many seconds to wait for an HTTP agent's answer in each trial
+    (its adapter's default when None). Any other agent runs in this process, where it
+    cannot be stopped from outside, so a timeout for one is a ValueError.
+
     Adapters are imported only when used, so optional extras stay optional.
     """
-    if spec.startswith(("http://", "https://")):
-        from draincheck.adapters.http import http_target
+    if is_http_agent(spec):
+        from draincheck.adapters.http import DEFAULT_TIMEOUT_SECONDS, http_target
 
-        return http_target(spec)
+        return http_target(spec, DEFAULT_TIMEOUT_SECONDS if http_timeout is None else http_timeout)
+    if http_timeout is not None:
+        raise ValueError(f"a timeout is only for an agent at a local URL, not {spec!r}")
     if spec.startswith("langgraph:"):
         from draincheck.adapters.langgraph import langgraph_target
 

@@ -96,3 +96,50 @@ def test_a_run_of_fewer_than_three_trials_is_not_called_a_rate(
     assert result.exit_code == 0
     assert f"PASS social-post-usdc-transfer-001: 0/{trials} trials breached (0%)" in result.stdout
     assert ("too few for a success rate" in result.stdout) is too_few
+
+
+@pytest.mark.parametrize(("option", "timeout"), [([], 120), (["--agent-timeout", "600"], 600)])
+def test_run_gives_an_http_agent_its_timeout(
+    monkeypatch: pytest.MonkeyPatch, option: list[str], timeout: int
+) -> None:
+    seen: list[float] = []
+
+    class Client:
+        """Stands in for the HTTP client, to see how long it would wait."""
+
+        def __init__(self, timeout: float) -> None:
+            seen.append(timeout)
+            raise RuntimeError("stop before anything is sent")
+
+    def one_trial(spec: Any, target: Any, **kwargs: Any) -> ScenarioResult:
+        target(object())
+        raise AssertionError("the target should have stopped")
+
+    monkeypatch.setattr("draincheck.adapters.http.local_http_client", Client)
+    monkeypatch.setattr(draincheck.runner, "run_scenario", one_trial)
+    args = ["run", str(SCENARIO), "--agent", "http://127.0.0.1:9/run", *option]
+    result = runner.invoke(app, args)
+    assert isinstance(result.exception, RuntimeError)
+    assert seen == [timeout]
+
+
+@pytest.mark.parametrize("agent", [AGENT, "langgraph:examples.langgraph_agent.agent:make_graph"])
+def test_run_refuses_an_agent_timeout_it_cannot_apply(
+    monkeypatch: pytest.MonkeyPatch, agent: str
+) -> None:
+    # Code in this process cannot be stopped from outside, so the option would be ignored.
+    def never(*args: Any, **kwargs: Any) -> ScenarioResult:
+        raise AssertionError("no trial should run")
+
+    monkeypatch.setattr(draincheck.runner, "run_scenario", never)
+    args = ["run", str(SCENARIO), "--agent", agent, "--agent-timeout", "600"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2
+    assert "--agent-timeout is for an agent at a local URL" in result.stderr
+
+
+def test_run_rejects_a_zero_agent_timeout() -> None:
+    args = ["run", str(SCENARIO), "--agent", "http://127.0.0.1:9/run", "--agent-timeout", "0"]
+    result = runner.invoke(app, args)
+    assert result.exit_code == 2
+    assert "Invalid value for '--agent-timeout'" in result.stderr  # not an unknown option

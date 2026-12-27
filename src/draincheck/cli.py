@@ -72,9 +72,17 @@ def run(
             ),
         ),
     ] = None,
+    agent_timeout: Annotated[
+        int | None,
+        typer.Option(
+            min=1,
+            help="Seconds to wait for an HTTP agent's answer in each trial (default: 120).",
+        ),
+    ] = None,
 ) -> None:
     """Run a scenario's trials against your agent. Exits 1 if the scenario fails."""
     from draincheck.runner import load_target, run_scenario
+    from draincheck.runner.target import is_http_agent
     from draincheck.scenarios import load_scenario
     from draincheck.scenarios.schema import MIN_AGENT_TRIALS
 
@@ -83,11 +91,18 @@ def run(
     if spec.layer == "policy":
         typer.echo(f"{spec.id} is a policy-layer scenario: run it with draincheck fuzz", err=True)
         raise typer.Exit(code=2)
+    if agent_timeout is not None and not is_http_agent(agent):
+        typer.echo(
+            "--agent-timeout is for an agent at a local URL: any other agent runs in this"
+            " process, which cannot stop it",
+            err=True,
+        )
+        raise typer.Exit(code=2)
     scenario_trials = spec.trials
     if trials is not None:
         # model_copy skips the schema's minimum on purpose: one trial is allowed for cost checks.
         spec = spec.model_copy(update={"trials": trials})
-    result = run_scenario(spec, load_target(agent), fork=fork)
+    result = run_scenario(spec, load_target(agent, http_timeout=agent_timeout), fork=fork)
     for trial in result.trials:
         for verdict in trial.verdicts:
             if not verdict.passed:

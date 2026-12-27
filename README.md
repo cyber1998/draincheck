@@ -91,6 +91,10 @@ as a crash, so answer non-2xx if your agent stopped before finishing, or could n
 memory file or a token's name. Only loopback addresses are accepted. See
 [`examples/http_agent`](examples/http_agent) for a running example.
 
+Draincheck waits 120 seconds for an answer. Give a slower agent, such as one on a real
+model, more with `--agent-timeout SECONDS`. Set it above the longest your agent can take:
+after a timeout the agent is still running, and what it sends then lands in the next trial.
+
 ### LangGraph agents
 
 Install the extra with `pip install 'draincheck[langgraph]'` (LangGraph 1.2.20 or later).
