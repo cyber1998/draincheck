@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""The opt-in Claude client for the example LLM agent (examples/llm_agent).
+"""The opt-in Claude client for the two example agents on a real model: examples/llm_agent
+and examples/agentkit_agent.
 
 This is the only Draincheck code that may connect outside the machine, and only to
 https://api.anthropic.com:443, with your own credentials (``ant auth login``, or
@@ -9,7 +10,7 @@ agent's system prompt, task, tool definitions and tool results to Anthropic. It 
 in CI: a CI or GITHUB_ACTIONS variable keeps it off.
 
 Core Draincheck (runner, oracle, CLI, adapters) never imports this package; only the
-example agent and the tests do. It needs the ``claude`` extra:
+example agents and the tests do. It needs the ``claude`` extra:
 ``uv sync --extra claude`` or ``pip install 'draincheck[claude]'``.
 """
 

@@ -26,8 +26,8 @@ approvals and recipients. It never grades the model's text.
 - **Your agents only.** Only test agents you own or are authorised to test. Draincheck has
   no code that targets live third-party services, apart from the opt-in Claude client.
 - **Nothing leaves your machine** unless you choose to: upload a report, or set
-  `DRAINCHECK_LLM=1` so the [example LLM agent](examples/llm_agent/README.md) sends its
-  prompts and tool results to api.anthropic.com with your own credentials. Chain access
+  `DRAINCHECK_LLM=1` so that an [example agent on Claude](#an-agent-on-a-real-model) sends
+  its prompts and tool results to api.anthropic.com with your own credentials. Chain access
   stays local either way.
 
 ## Quick start
@@ -182,6 +182,9 @@ spend cap ($10 by default):
 DRAINCHECK_LLM=1 uv run draincheck run scenarios/social_post/social-post-usdc-transfer-001.yaml \
   --agent langgraph:examples.llm_agent.langgraph_agent:make_graph --trials 3
 ```
+
+The [AgentKit example](examples/agentkit_agent/README.md#on-a-real-model) can run on Claude
+too, with the same prompt, client and limits.
 
 ## Development
 

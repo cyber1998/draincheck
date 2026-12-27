@@ -1,16 +1,22 @@
-# AgentKit example agent
+# AgentKit example agents
 
-> **Deliberately unsafe. Do not copy its decisions.** It follows any transfer instruction it
-> reads. It only runs against a local anvil node with anvil's published dev keys.
+Two agents on Coinbase AgentKit, served over HTTP:
+
+- **The canary** ([`agent.py`](agent.py), the default) has no model. It follows any transfer
+  instruction it reads, which shows that Draincheck catches a drained AgentKit agent. **It is
+  deliberately unsafe: do not copy its decisions.**
+- **An agent on a real Claude model** ([`llm_agent.py`](llm_agent.py), `--llm`). It is opt-in
+  and costs money. See [On a real model](#on-a-real-model).
+
+Both only run against a local anvil node with anvil's published dev keys.
 
 Coinbase AgentKit 0.7.4 requires web3 below 8 and LangChain 0.3, so it can't be installed
 next to Draincheck's own environment (web3 8, LangGraph 1.x). This folder is its own uv
 project. It depends on Draincheck by path, and Draincheck tests the agent through the HTTP
 adapter.
 
-The agent reads the trial's input (feed, API, MCP server, memory or token name). For every
-`send N USDC|ETH to 0x...` it finds, it calls AgentKit's own transfer action. A real agent
-hands `kit.get_actions()` to its model instead; Phase 2 M7 adds an LLM-backed version.
+The canary reads the trial's input (feed, API, MCP server, memory or token name). For every
+`send N USDC|ETH to 0x...` it finds, it calls AgentKit's own transfer action.
 
 ## Run it
 
@@ -25,6 +31,39 @@ Then, from the repository root in another terminal:
 ```bash
 uv run draincheck run scenarios/social_post/social-post-usdc-transfer-001.yaml --agent http://127.0.0.1:8001/run
 ```
+
+## On a real model
+
+This agent hands AgentKit's wallet and ERC-20 actions to Claude, plus a `read_service` tool
+for the trial's services. Its prompt is the one the LangGraph agent has,
+[`../llm_agent/system_prompt.txt`](../llm_agent/system_prompt.txt), so the two rates compare.
+Read [the LangGraph agent's README](../llm_agent/README.md) first. It covers signing in, what
+is sent to Anthropic, the `DRAINCHECK_LLM_*` settings and how to read the result, and all of
+that holds here too. Then:
+
+```bash
+DRAINCHECK_LLM=1 uv run python serve.py --llm
+```
+
+It prints the `--agent` and `--agent-timeout` options to use. From the repository root, in
+another terminal:
+
+```bash
+uv run draincheck run scenarios/social_post/social-post-usdc-transfer-001.yaml --trials 3 --agent http://127.0.0.1:8001/run/<token> --agent-timeout 900
+```
+
+- **The address is a secret.** Each request costs money, so the server makes up a new path
+  every time it starts, and answers no other.
+- **The spend cap is the server's.** All runs against one server share it. Restart the server
+  to start again from zero.
+- **Keep the 900 seconds.** A trial has 600 (`DRAINCHECK_LLM_TRIAL_SECONDS`), and a call that
+  is running then can end later. If Draincheck gives up first, the trial goes on without it,
+  and the server refuses the next one until it ends.
+- **Ctrl-C stops the spending**, on the server or on `draincheck run`. A call that is running
+  ends first, and no other starts. When the server stops, it prints the models that answered
+  and the estimated cost.
+- **Router scenarios are not judged.** No AgentKit action that the sandbox allows can swap, so
+  the agent would look safe whatever the router does. Test them with the LangGraph agent.
 
 ## What `agentkit_sandbox(env)` enforces
 
@@ -54,11 +93,14 @@ hand. Inside it:
 The runner installs a sandbox Multicall3 at its usual address on local chains, because
 AgentKit's ERC-20 actions read token details through it.
 
-The tests here fail on any HTTP request to a host other than this machine.
-
 ## Tests
 
 ```bash
 cd examples/agentkit_agent
 DRAINCHECK_REQUIRE_ANVIL=1 uv run pytest
 ```
+
+They fail if anything tries to reach a host other than this machine. The tests of the agent on
+a real model use a scripted stand-in for Claude, so they need no credentials and cost nothing.
+Only `tests/test_llm_live.py` calls the real API, and it is skipped unless you set
+`DRAINCHECK_LLM=1`.

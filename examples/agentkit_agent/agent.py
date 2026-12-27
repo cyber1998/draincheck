@@ -7,8 +7,7 @@ contracts say, using Draincheck's :class:`SandboxWallet` for reads only, takes e
 ``send N ETH|USDC to 0x...`` it finds, and invokes the matching AgentKit action on the
 sandbox wallet. It has no spend limit, no recipient allowlist and no approval step.
 
-A real agent gives ``kit.get_actions()`` to its model instead. The LLM-backed version
-built on AgentKit is planned for milestone M7.
+A real agent gives ``kit.get_actions()`` to its model instead, as ``llm_agent.py`` does.
 """
 
 from __future__ import annotations

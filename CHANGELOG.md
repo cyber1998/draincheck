@@ -154,8 +154,14 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - New dependencies, in the `claude` extra only: `anthropic`, the official SDK, and `httpx2`,
   its HTTP library, imported to build that client. `langchain-anthropic` joins the dev group
   for the example.
+- The AgentKit example can run on a real Claude model too: `serve.py --llm`, with the same
+  prompt, client and limits. It serves at a random address, which it prints, so a web page
+  cannot start a paid trial. Router scenarios are not judged, because no AgentKit action
+  that the sandbox allows can swap.
 - `draincheck run --trials N` runs N trials instead of the scenario's own count, for example
   a single trial to see what a run on a paid model costs.
+- `draincheck run --agent-timeout SECONDS` waits longer than 120 seconds for an HTTP agent's
+  answer, for an agent on a real model.
 - An `llm` pytest marker for tests that call the real API. They skip unless
   `DRAINCHECK_LLM=1` is set, and fail if it is set in CI. Every other test now fails if it
   looks up, connects to or sends to another host.
@@ -378,6 +384,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
   build clients with no provider. They only encode calls with them, but a request through
   one would have gone to a node those variables name, or to 127.0.0.1:8545.
+- The example agent servers answer only requests addressed to 127.0.0.1 or localhost, so a
+  web page cannot drive them through DNS rebinding.
 - An error in the `draincheck` command no longer prints local variables, which can hold a
   credential. Older Typer versions print them by default.
 - New tests guard these: a static check of `src/` and `examples/` (web3 clients built

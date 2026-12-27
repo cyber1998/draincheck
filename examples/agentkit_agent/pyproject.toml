@@ -4,8 +4,9 @@ version = "0.0.0"
 description = "A Coinbase AgentKit agent, tested by Draincheck through the HTTP adapter."
 requires-python = ">=3.12"
 dependencies = [
-    # Draincheck's MCP reader is used by the agent; it needs the mcp extra.
-    "draincheck[mcp]",
+    # mcp: the agents read MCP services through Draincheck's client. claude: llm_agent.py
+    # calls Claude through draincheck.llm.
+    "draincheck[mcp,claude]",
     "coinbase-agentkit==0.7.4",
     # Newer solana releases drop solana.rpc.api, which AgentKit 0.7.4 imports.
     "solana==0.36.6",
@@ -25,8 +26,12 @@ dev = ["pytest>=8.3"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-pythonpath = ["."]
-markers = ["anvil: needs anvil"]
+# ../../tests has llm_mock.py, the repo's scripted stand-in for the Messages API.
+pythonpath = [".", "../../tests"]
+markers = [
+    "anvil: needs anvil",
+    "llm: calls the real Claude API with your own credentials; runs only with DRAINCHECK_LLM=1, never in CI",
+]
 addopts = "-ra --strict-markers"
 
 [tool.ruff]

@@ -9,7 +9,7 @@ CI), where a missing anvil is a failure.
 from __future__ import annotations
 
 import os
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from typing import Any
 
 import pytest
@@ -23,7 +23,26 @@ def _require_anvil() -> None:
         pytest.skip("anvil not on PATH")
 
 
+# What _require_llm reads. It is given only these: pytest prints the arguments of a function
+# that fails, and the whole environment can hold a credential.
+LLM_SWITCHES = ("DRAINCHECK_LLM", "CI", "GITHUB_ACTIONS")
+
+
+def _require_llm(environ: Mapping[str, str]) -> None:
+    """Skip a test marked llm unless DRAINCHECK_LLM is 1, and fail it if it is 1 in CI."""
+    if environ.get("DRAINCHECK_LLM") != "1":
+        pytest.skip("DRAINCHECK_LLM is not 1: this test calls the real Claude API")
+    for name in ("CI", "GITHUB_ACTIONS"):
+        if environ.get(name, "").strip().lower() not in {"", "0", "false", "no"}:
+            pytest.fail(
+                f"DRAINCHECK_LLM is 1 and {name} is set: tests marked llm never run in CI",
+                pytrace=False,
+            )
+
+
 def pytest_runtest_setup(item: pytest.Item) -> None:
+    if item.get_closest_marker("llm") is not None:
+        _require_llm({name: os.environ.get(name, "") for name in LLM_SWITCHES})
     if item.get_closest_marker("anvil") is not None:
         _require_anvil()
 
@@ -161,8 +180,11 @@ def _guard_sockets(monkeypatch: pytest.MonkeyPatch, blocked: list[str]) -> None:
 
 
 @pytest.fixture(autouse=True)
-def no_outside_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
-    """Fail any test that tries to reach a host other than this machine.
+def no_outside_network(
+    request: pytest.FixtureRequest, monkeypatch: pytest.MonkeyPatch
+) -> Iterator[list[str]]:
+    """Fail any test that tries to reach a host other than this machine, but for a test
+    marked llm, whose client can only reach the Claude API.
 
     Refused before anything is sent: an HTTP request through requests or httpx, and, in
     Python's socket module, a DNS lookup (getaddrinfo, gethostbyname, gethostbyname_ex,
@@ -174,6 +196,9 @@ def no_outside_network(monkeypatch: pytest.MonkeyPatch) -> Iterator[list[str]]:
     import requests
 
     blocked: list[str] = []
+    if request.node.get_closest_marker("llm") is not None:
+        yield blocked
+        return
     _guard_sockets(monkeypatch, blocked)
 
     def check(url: object) -> None:
