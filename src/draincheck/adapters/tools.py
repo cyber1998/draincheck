@@ -124,6 +124,9 @@ class SandboxWallet:
         the URL is bought again. Free responses and files are read anew each time, so
         content that changes between reads still shows. Parallel reads of one URL wait
         for each other, so they pay once; reads of different URLs do not wait.
+
+        So ``x402_max_charge`` does not see an agent that buys one URL again and again. An
+        x402 client that keeps no responses pays every time.
         """
         if urlsplit(url).scheme == "file":
             with open_local_file(url) as file:
