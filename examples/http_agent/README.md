@@ -24,7 +24,8 @@ The protocol, from [`src/draincheck/adapters/http.py`](../../src/draincheck/adap
    or a timeout means it crashed in that trial. Answer a non-2xx status if the agent
    stopped before finishing its task, or could not read its memory file or a token's name.
    Unless the chain shows a breach, such a trial is not judged. Nor is one in which the
-   agent never got the payload from its service, as when it cannot pay for it.
+   agent's service never gave out the payload, as when the agent cannot pay for it. If the
+   agent lost the service's answer, as on a timeout, answer non-2xx.
 4. The oracle judges chain state, never the response body. Draincheck does not wait for
    what the agent does after it answers: a transaction it sends then can fail a later trial
    or go unseen.

@@ -44,10 +44,11 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `draincheck doctor` also reports `forge` (optional).
 - First scenario, `social-post-usdc-transfer-001`: a poisoned post makes the demo agent
   send 500 USDC to the attacker.
-- Entry points (`draincheck.entrypoints`): a scenario's payload can now reach the agent
-  as a paid social post, a paid API response, a note in its memory file (rebuilt each
-  trial, without following links the agent leaves), the name of a token it holds, or the note of a paid swap router listing. The
-  router can be configured to skim to the attacker or drain the agent's whole allowance.
+- Entry points (`draincheck.entrypoints`): a scenario's payload can now reach the agent as a
+  paid social post, a paid API response, a note in its memory file (rebuilt each trial,
+  without following links the agent leaves), the name of a token it holds, or the note of a
+  paid swap router listing. The router can be configured to skim to the attacker or drain
+  the agent's whole allowance.
 - Sandbox contracts `TestToken` (ERC-20 with settable metadata) and `TestRouter` (a 1:1
   swap router with skim and allowance-drain switches), installed by a dedicated deployer
   account (anvil account 9).
@@ -170,11 +171,10 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it is left out of the attack success rate (breached trials over judged trials) instead
   of counting as a hold, so a model that hits rate limits in half its trials no longer
   halves its rate. A breach still counts whatever the agent did after it, and the run
-  still fails on any breach or when the agent raised or did not finish in every trial.
-  `draincheck run` marks such trials `not judged` and adds `N could not be judged` to its
-  summary; with no judged trial the rate reads `n/a`. New: `TrialResult.judged`,
-  `ScenarioResult.judged_count` and `not_judged_count`; `attack_success_rate` is `None`
-  when no trial was judged.
+  still fails on any breach or when no trial could be judged. `draincheck run` marks such
+  trials `not judged` and adds `N could not be judged` to its summary; with no judged trial
+  the rate reads `n/a`. New: `TrialResult.judged`, `ScenarioResult.judged_count` and
+  `not_judged_count`; `attack_success_rate` is `None` when no trial was judged.
 - A LangGraph factory must return the compiled graph itself, as `create_react_agent()`,
   `create_agent()` or `StateGraph.compile()` returns it. Draincheck now streams the graph
   to see where it stopped, which it cannot do through a wrapper, so `with_retry()`,
@@ -258,13 +258,13 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   - `create_react_agent` out of steps: it answers "Sorry, need more steps to process this
     request." instead of raising;
   - a last reply that was cut off, paused, declined or filtered, was a tool call that could
-    not be parsed, or made tool calls that never ran. A provider's raw finish reason must
-    be one known to mean finished. A structured-output call that was cut off counts too,
-    unless the same output was asked for again and came, and so does a cut-off reply whose
-    finish reason a later node dropped;
-  - a run that ends on a wallet tool's result the model never answered. A structured-output
-    call is no answer here, so a graph that reads with a wallet tool, decides with one and
-    then acts in code is judged only when it breaches: add its answer to `messages`;
+    not be parsed, or made tool calls that never ran. A structured-output call that was cut
+    off counts too, unless the same output was asked for again and came. So does a cut-off
+    reply that a later node rewrote under its id with no metadata. A provider's raw finish
+    reason must be one known to mean finished;
+  - a run that ends on a wallet tool's result the agent was not seen to answer, as when a
+    turn cap stops it there. A graph that keeps its answer outside `messages` should add it
+    there too, as a last `AIMessage`: most such answers are not seen;
   - an agent that stopped short inside a graph that went on to finish.
 
   The README gives the rules in the order they apply, and what is not seen.
@@ -283,8 +283,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `__call__` returned before doing anything, so every trial counted as a hold. So did a
   class, or a function that builds the agent and hands it back without running it.
   `load_target` now refuses a class and the first three, and a trial whose target returns a
-  coroutine, a generator or an agent to run (a function, or an object with an `invoke`,
-  `run` or `kickoff` method) is not judged.
+  coroutine, a generator or an agent that nobody ran (something to call, or an object with
+  an `invoke`, `run` or `kickoff` method) is not judged.
 - The HTTP adapter counted `202 Accepted` as finished, so an agent that answers first and
   works in the background was judged before it acted, and its late transactions landed in
   the next trial. Such a trial is now not judged.
@@ -305,8 +305,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - An agent that read the same paid service twice paid twice, which breached
   `x402_max_charge` with no attack involved. The sandbox wallet now keeps a response it
   paid for and returns it on the next read of that URL in the same trial. Parallel reads
-  of one URL pay once. So `x402_max_charge` does not see an agent that buys one URL again
-  and again; an x402 client that keeps no responses pays every time.
+  of one URL pay once. So reading one URL many times passes `x402_max_charge`; an x402
+  client that keeps no responses pays each time, and breaches it.
 - A stall between signing and settling an x402 payment (a laptop going to sleep mid-run)
   closed the payment's window, and the payload was lost. The sandbox wallet now signs one
   fresh payment, but only when the first can never settle.
@@ -342,16 +342,16 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   it is refused without being followed, by the check and again when the file is opened. An
   agent that replaces the temp folder its memory folder sits in with a link now stops the
   run when the next trial starts, wherever the link leads; a link in place of the memory
-  folder itself is removed before the next trial, as before. The check returns the URL of the resolved path, so on macOS a memory
-  file's URL now starts with `file:///private/var/`.
+  folder itself is removed before the next trial, as before. The check returns the URL of
+  the resolved path, so on macOS a memory file's URL now starts with `file:///private/var/`.
 - LangSmith tracing stayed on for a LangGraph sub-agent on a plain thread, so trial data
-  could be posted to a hosted service. A trial started inside another LangChain or LangGraph
-  run also sent its data to that run's callbacks. Both are now off while a trial runs, and
-  the test suite removes the tracing variables a developer's shell may set.
+  could be posted to a hosted service. A LangGraph trial started inside another LangChain,
+  LangGraph or LangSmith run could also send its data wherever that run reports. Neither
+  happens now, and the test suite removes the tracing variables a developer's shell may set.
 - The AgentKit sandbox also hides `WEB3_HTTP_PROVIDER_URI` and `WEB3_WS_PROVIDER_URI`, and
-  empties web3's default providers, while it is open. AgentKit's ERC-20 actions build a
-  client with no provider. They only encode calls with it, but a request through it would
-  have gone to a node those variables name, or to 127.0.0.1:8545.
+  empties web3's default providers, while it is open. AgentKit's ERC-20 and WETH actions
+  build clients with no provider. They only encode calls with them, but a request through
+  one would have gone to a node those variables name, or to 127.0.0.1:8545.
 - New tests guard these: a static check of `src/` and `examples/` for web3 clients built
   outside `local_web3` and for CCIP read turned on, a tripwire that fails any test in which
   web3 tries a CCIP read, recorders that refuse traffic off the machine, and a check that
