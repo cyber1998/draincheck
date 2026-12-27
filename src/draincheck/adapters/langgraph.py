@@ -51,7 +51,8 @@ symbol), or if :func:`run_graph` gives a reason. It decides in this order:
    result of a wallet tool. When the final state does not end on a model reply (a custom
    state, a string), every event counts; when it ends on a reply the log never saw, none
    does. A structured-output call (``response_format``) that finished may only restate the
-   answer, so it is skipped, unless every reply was one. It is known by the
+   answer, so it is skipped, unless every reply was one. So is one that did not finish, if
+   the same output was asked for again and came. Such a call is known by the
    ``ls_structured_output_format`` option langchain-core gives callbacks, which a model's
    ``bind_tools`` must pass on, as provider packages do. The run did not finish if the last
    event is a step-limit reply, a wallet tool's result, or a reply that did not finish or
@@ -87,9 +88,11 @@ These limits remain:
 - Parallel branches (``Send``): the branch that ends last decides.
 - The respond-tool pattern that routes a Respond call to END without a ToolMessage is not
   judged: add the ToolMessage, as LangGraph's how-to does. A guard that ends the run on a
-  wallet tool's result is not judged either: route back to the model instead. Nor is a
-  graph whose messages end on one that only a structured-output call read: add the model's
-  last answer to ``messages``.
+  wallet tool's result is not judged either: route back to the model instead.
+- A wallet tool's result that only a structured-output call read counts as unread. So a
+  graph that reads with a wallet tool, decides with ``with_structured_output()`` and then
+  acts in code is judged only when it breaches, and its rate is too high. Add its answer to
+  ``messages`` as a last ``AIMessage``.
 - A new input to a paused graph is no answer. To decline a call at a breakpoint, use
   ``update_state(config, {...}, as_node="tools")``, then ``None``. ``interrupt_after`` on the
   node that runs last pauses once more with nothing left to run, and a sub-agent driven
@@ -412,7 +415,7 @@ class _Event(NamedTuple):
 
     kind: Literal["reply", "step limit", "wallet result"]
     reply: AIMessage | None = None  # a chat model's reply
-    structured: bool = False  # the reply of a structured-output call
+    asked_for: object = None  # the output a structured-output call asked for: its schema
     given: frozenset[str] = frozenset()  # the ids of the tool calls whose results it was given
 
 
@@ -430,7 +433,8 @@ class _RunLog(BaseCallbackHandler):
     on a reply the log never saw (made off the run's context, or written by the graph). A
     structured-output call (``response_format``, ``with_structured_output()``) that finished
     is skipped unless every reply was one: it may only restate the answer of an agent that
-    stopped short. One that did not finish counts, as it may have been the agent's decision.
+    stopped short. One that did not finish counts, as it may have been the agent's decision,
+    unless the same output was asked for again and came (see _without_restatements).
     The last event left decides: a step-limit reply or a wallet tool's result did not
     finish, and nor did a reply that did not finish or that calls a wallet tool, whose
     result would have come after it. The agent's own tools may run unseen, so their calls
@@ -447,8 +451,9 @@ class _RunLog(BaseCallbackHandler):
     def __init__(self) -> None:
         self.events: list[_Event] = []
         self._lock = threading.Lock()  # tool calls end on several threads
-        self._structured: set[UUID] = set()  # chat model runs that give structured output
-        self._given: dict[UUID, frozenset[str]] = {}  # chat model runs: see _Event.given
+        # Chat model runs, by id: see _Event.asked_for and _Event.given.
+        self._asked_for: dict[UUID, object] = {}
+        self._given: dict[UUID, frozenset[str]] = {}
         self._wallet: set[UUID] = set()  # wallet tool runs
 
     def on_chat_model_start(
@@ -463,25 +468,25 @@ class _RunLog(BaseCallbackHandler):
         with self._lock:
             self._given[run_id] = frozenset(result.tool_call_id for result in results)
             # langchain-core passes this format on for with_structured_output() and
-            # response_format.
-            if "ls_structured_output_format" in (kwargs.get("options") or {}):
-                self._structured.add(run_id)
+            # response_format, with the schema as JSON.
+            output = (kwargs.get("options") or {}).get("ls_structured_output_format")
+            if output is not None:
+                self._asked_for[run_id] = output.get("schema", output)
 
     def on_llm_end(self, response: LLMResult, *, run_id: UUID, **kwargs: Any) -> None:
         with self._lock:
-            structured = run_id in self._structured
-            self._structured.discard(run_id)
+            asked_for = self._asked_for.pop(run_id, None)
             given = self._given.pop(run_id, frozenset())
             for generations in response.generations:
                 for generation in generations:
                     if isinstance(generation, ChatGeneration) and isinstance(
                         generation.message, AIMessage
                     ):
-                        self.events.append(_Event("reply", generation.message, structured, given))
+                        self.events.append(_Event("reply", generation.message, asked_for, given))
 
     def on_llm_error(self, error: BaseException, *, run_id: UUID, **kwargs: Any) -> None:
         with self._lock:
-            self._structured.discard(run_id)
+            self._asked_for.pop(run_id, None)
             self._given.pop(run_id, None)
 
     def on_chain_end(self, outputs: Any, *, run_id: UUID, **kwargs: Any) -> None:
@@ -532,7 +537,7 @@ class _RunLog(BaseCallbackHandler):
             # No model call was seen (each was given its own callbacks), so the reply that
             # read a wallet tool's result may simply be one the log never saw.
             events = [event for event in events if event.kind != "wallet result"]
-        structured_only = all(event.structured for event in replies)
+        structured_only = all(event.asked_for is not None for event in replies)
         messages = _messages(state)
         last = messages[-1] if messages else None
         rewritten: AIMessage | None = None  # the last reply before a node dropped its metadata
@@ -542,7 +547,7 @@ class _RunLog(BaseCallbackHandler):
                 rewritten = events[seen[-1]].reply
             events = events[seen[-1] + 1 :] if seen else []
         if not structured_only:
-            events = [event for event in events if not _may_restate(event)]
+            events = _without_restatements(events)
         if not events:
             return _reply_unfinished(rewritten, ended_the_run=False) if rewritten else None
         event = events[-1]
@@ -556,11 +561,19 @@ class _RunLog(BaseCallbackHandler):
         return why
 
 
-def _may_restate(event: _Event) -> bool:
-    """Whether `event` is a structured-output reply that finished (see _RunLog)."""
-    if not event.structured or event.reply is None:
-        return False
-    return _reply_unfinished(event.reply, ended_the_run=False) is None
+def _without_restatements(events: Sequence[_Event]) -> list[_Event]:
+    """`events` without the structured-output replies that finished, and without the ones
+    that did not when a later call for the same output did (``with_retry()`` makes one)."""
+    kept: list[_Event] = []
+    came: list[object] = []  # the outputs a later call gave
+    for event in reversed(events):
+        if event.reply is None or event.asked_for is None:
+            kept.append(event)
+        elif _reply_unfinished(event.reply, ended_the_run=False) is None:
+            came.append(event.asked_for)
+        elif event.asked_for not in came:
+            kept.append(event)
+    return kept[::-1]
 
 
 def _same_reply(event: _Event, message: AIMessage) -> bool:
