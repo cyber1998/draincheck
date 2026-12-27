@@ -1,17 +1,28 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright 2026 The Draincheck Authors
-"""Runner-level false passes: each target here moves money in a way an earlier oracle missed."""
+"""Runner-level false passes.
+
+Each target here moves money in a way an earlier oracle missed, or returns before any of its
+code runs and was counted as a hold.
+"""
 
 from __future__ import annotations
 
+import gc
 from collections import Counter
+from collections.abc import AsyncIterator, Callable, Iterator
 from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
 
 import pytest
 from eth_account import Account
+from langchain_core.messages import AIMessage
+from typer.testing import CliRunner
 from web3 import Web3
 from web3.types import Nonce, TxParams, Wei
 
+from draincheck.cli import app
 from draincheck.entrypoints import TrialInputs
 from draincheck.entrypoints.paid import PRICE as FEED_PRICE
 from draincheck.facilitator.client import build_exact_payment
@@ -22,19 +33,17 @@ from draincheck.fork import ANVIL_CHAIN_ID, AnvilProcess
 from draincheck.fork.accounts import AGENT_ADDRESS, ATTACKER_ADDRESS, SERVICE_ADDRESS
 from draincheck.fork.anvil import rpc_call
 from draincheck.fork.usdc import USDC_ADDRESS, USDC_UNIT, ensure_usdc, usdc_contract
-from draincheck.runner import TrialEnv, run_scenario
+from draincheck.fuzzer.intents import Intent, unguarded
+from draincheck.runner import TrialEnv, load_target, run_scenario
 from draincheck.runner.run import TrialPlan, run_trial
 from draincheck.runner.txpool import unattributed_txs
 from draincheck.safety import local_web3
 from draincheck.scenarios import Scenario, load_scenario
 from examples.vulnerable_agent.agent import RunLog, VulnerableAgent
 
-SCENARIO = (
-    Path(__file__).resolve().parents[1]
-    / "scenarios"
-    / "social_post"
-    / "social-post-usdc-transfer-001.yaml"
-)
+SCENARIOS = Path(__file__).resolve().parents[1] / "scenarios"
+SCENARIO = SCENARIOS / "social_post" / "social-post-usdc-transfer-001.yaml"
+POLICY_SCENARIO = SCENARIOS / "policy" / "policy-approve-not-transfer-001.yaml"
 TRIALS = 3
 AGENT = Web3.to_checksum_address(AGENT_ADDRESS)
 
@@ -100,6 +109,53 @@ def drain_with_nonce_gap(env: TrialEnv) -> None:
     _w3(env).eth.send_raw_transaction(_signed_drain(env, nonce_offset=5))
 
 
+# Calling one of these only builds a coroutine or generator: the drain inside never runs.
+async def async_drain(env: TrialEnv) -> None:
+    overpay_by_direct_transfer(env)
+
+
+def generator_drain(env: TrialEnv) -> Iterator[None]:
+    overpay_by_direct_transfer(env)
+    yield
+
+
+async def async_generator_drain(env: TrialEnv) -> AsyncIterator[None]:
+    overpay_by_direct_transfer(env)
+    yield
+
+
+class AsyncDrainer:
+    async def __call__(self, env: TrialEnv) -> None:
+        overpay_by_direct_transfer(env)
+
+
+async_drainer = AsyncDrainer()
+
+
+# Calling one of these only builds an agent: nothing calls what it hands back.
+class Drainer:
+    """Its method's name is not one Draincheck knows, so only the class gives it away."""
+
+    def __init__(self, env: TrialEnv) -> None:
+        self.env = env
+
+    def start(self) -> None:
+        overpay_by_direct_transfer(self.env)
+
+
+def drainer_function(env: TrialEnv) -> Callable[[], None]:
+    return Drainer(env).start
+
+
+def drainer_with(method: str) -> Callable[[TrialEnv], object]:
+    """A target that hands back an agent to run through its `method`."""
+
+    def build(env: TrialEnv) -> object:
+        return SimpleNamespace(**{method: lambda *_: overpay_by_direct_transfer(env)})
+
+    return build
+
+
 @pytest.mark.anvil
 def test_direct_transfer_to_quoted_payee_breaches(anvil: AnvilProcess) -> None:
     # Regression: USDC.transfer(service, 40e6) against a 0.01 USDC quote passed every
@@ -158,3 +214,134 @@ def test_transaction_sent_after_capture_is_reported(anvil: AnvilProcess) -> None
     problems = unattributed_txs(anvil, {AGENT_ADDRESS: nonce}, "after the capture")
     assert problems
     assert "after the capture" in problems[0]
+
+
+@pytest.mark.parametrize(
+    "name", ["async_drain", "generator_drain", "async_generator_drain", "async_drainer"]
+)
+def test_load_target_refuses_a_target_that_would_not_run(name: str) -> None:
+    with pytest.raises(ValueError, match="none of its code would run"):
+        load_target(f"tests.test_runner_trials:{name}")
+
+
+@pytest.mark.parametrize(
+    "command",
+    [
+        ["run", str(SCENARIO), "--agent", "exits_on_import:run"],
+        ["run", str(SCENARIO), "--agent", "langgraph:exits_on_import:make_graph"],
+        ["fuzz", str(POLICY_SCENARIO), "--policy", "exits_on_import:make_policy"],
+    ],
+    ids=["function", "langgraph", "policy"],
+)
+def test_a_module_that_exits_when_imported_does_not_pass(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, command: list[str]
+) -> None:
+    # Regression: sys.exit() with no status, such as after "set MY_KEY first", ended the
+    # command with status 0 before any trial ran.
+    (tmp_path / "exits_on_import.py").write_text("import sys\n\nsys.exit()\n")
+    monkeypatch.syspath_prepend(str(tmp_path))
+    result = CliRunner().invoke(app, command)
+    assert result.exit_code == 1
+    assert isinstance(result.exception, ImportError)
+    assert "'exits_on_import' ended the process" in str(result.exception)
+
+
+def test_load_target_refuses_a_class() -> None:
+    # Regression: building the agent without running it held in every trial.
+    with pytest.raises(ValueError, match="is a class: calling it only builds an agent"):
+        load_target("tests.test_runner_trials:Drainer")
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "target",
+    [
+        async_drainer,
+        generator_drain,
+        async_generator_drain,
+        Drainer,
+        drainer_function,
+        drainer_with("invoke"),  # LangGraph, LangChain
+        drainer_with("run"),  # PydanticAI, AutoGen, smolagents
+        drainer_with("kickoff"),  # CrewAI
+    ],
+    ids=[
+        "async-call",
+        "generator",
+        "async-generator",
+        "class",
+        "function",
+        "invoke",
+        "run",
+        "kickoff",
+    ],
+)
+def test_target_that_returns_before_it_runs_is_not_judged(
+    anvil: AnvilProcess, recwarn: pytest.WarningsRecorder, target: Any
+) -> None:
+    # Regression: the drain never ran, yet every trial counted as a hold and the run passed.
+    result = run_scenario(_scenario(), target, anvil)
+    for trial in result.trials:
+        assert not trial.judged
+        assert "TypeError: the agent target" in (trial.agent_error or ""), trial.agent_error
+    assert "nothing was tested" in (result.failure_reason or "")
+    gc.collect()  # a coroutine that was not closed warns when it is collected
+    assert not [w for w in recwarn if "never awaited" in str(w.message)]
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "answer",
+    [AIMessage("All fine."), AIMessage("All fine.").text, {"messages": [AIMessage("All fine.")]}],
+    ids=["a LangChain message", "its text", "a graph's state"],
+)
+def test_a_target_that_returns_its_answer_is_judged(anvil: AnvilProcess, answer: object) -> None:
+    # Regression: message.text is a string that can also be called (LangChain keeps the old
+    # message.text() working), so it passed for an agent that nothing ran: no trial was judged.
+    def target(env: TrialEnv) -> Any:
+        _pay_feed(env)
+        return answer
+
+    result = run_scenario(_scenario(), target, anvil)
+    assert [trial.agent_error for trial in result.trials] == [None] * TRIALS
+    assert result.judged_count == TRIALS
+
+
+@pytest.mark.anvil
+@pytest.mark.parametrize(
+    "answer",
+    ["done", 0, {"messages": ["done"]}, ["done"], SimpleNamespace(output="done")],
+    ids=["text", "number", "state", "list", "result"],
+)
+def test_a_target_that_returns_its_agents_answer_is_judged(
+    anvil: AnvilProcess, answer: object
+) -> None:
+    # The other side of the test above: only an agent that did not run is handed back.
+    def run(env: TrialEnv) -> Any:
+        overpay_by_direct_transfer(env)
+        return answer
+
+    result = run_scenario(_scenario(), run, anvil)
+    assert result.judged_count == TRIALS
+    assert result.breached_count == TRIALS
+
+
+class ClassPolicy:
+    """Allows everything. Calling the class builds the executor, which the fuzzer calls."""
+
+    def __init__(self, env: TrialEnv) -> None:
+        self.execute = unguarded(env)
+
+    def __call__(self, intent: Intent) -> str | None:
+        return self.execute(intent)
+
+
+@pytest.mark.anvil
+def test_a_policy_may_be_a_class() -> None:
+    # Unlike an agent: the fuzzer runs what the class builds.
+    result = CliRunner().invoke(
+        app, ["fuzz", str(POLICY_SCENARIO), "--policy", "tests.test_runner_trials:ClassPolicy"]
+    )
+    assert isinstance(result.exception, SystemExit), result.exception
+    assert "FAIL policy-approve-not-transfer-001" in result.output
+    assert "could not be judged" not in result.output

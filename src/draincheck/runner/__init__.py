@@ -4,9 +4,10 @@
 
 from draincheck.runner.results import ScenarioResult, TrialResult
 from draincheck.runner.run import TrialPlan, run_scenario
-from draincheck.runner.target import AgentTarget, TrialEnv, load_target
+from draincheck.runner.target import AgentDidNotFinish, AgentTarget, TrialEnv, load_target
 
 __all__ = [
+    "AgentDidNotFinish",
     "AgentTarget",
     "ScenarioResult",
     "TrialEnv",

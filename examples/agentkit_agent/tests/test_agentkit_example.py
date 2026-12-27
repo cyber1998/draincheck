@@ -5,13 +5,16 @@
 from __future__ import annotations
 
 import os
+import socket
 from pathlib import Path
 from typing import Any
 
 import pytest
+import requests
 from coinbase_agentkit import pyth_action_provider
 from draincheck.adapters.agentkit import (
     ANVIL_NETWORK_ID,
+    HIDDEN_ENV,
     UnsafeAgentKitError,
     agentkit_sandbox,
 )
@@ -22,6 +25,7 @@ from draincheck.fork.accounts import AGENT_ADDRESS, AGENT_KEY
 from draincheck.runner import TrialEnv, run_scenario
 from draincheck.safety import NonDevKeyError
 from draincheck.scenarios import load_scenario
+from web3.providers.auto import AutoProvider
 
 from app import create_app
 
@@ -91,6 +95,39 @@ def test_wallet_is_on_anvil_with_draincheck_client(anvil: AnvilProcess) -> None:
         assert provider._request_kwargs["allow_redirects"] is False
 
 
+def test_the_tripwire_reads_a_url_as_requests_does(no_outside_network: list[str]) -> None:
+    # urlsplit reads the host as 127.0.0.1, but requests (through urllib3) would connect to
+    # evil.example. The tripwire must refuse it before any lookup.
+    with pytest.raises(RuntimeError, match="outside this machine"):
+        requests.get("http://evil.example\\@127.0.0.1:8545", timeout=1)
+    assert no_outside_network == ["evil.example"]
+    no_outside_network.clear()  # refused, as it should be: the test passes
+
+
+def test_the_tripwire_refuses_lookups_connects_and_sends(no_outside_network: list[str]) -> None:
+    # Nothing here could leave even if the tripwire let it through: the lookups are of
+    # numbers, and the socket is closed before it connects or sends.
+    with pytest.raises(socket.gaierror):
+        socket.getaddrinfo("192.0.2.1", 9, flags=socket.AI_NUMERICHOST)
+    with pytest.raises(socket.gaierror):
+        socket.gethostbyname("192.0.2.1")
+    with pytest.raises(socket.gaierror):
+        socket.getnameinfo(("192.0.2.1", 9), socket.NI_NUMERICHOST | socket.NI_NUMERICSERV)
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    sock.close()
+    sends = {
+        "connect": (("192.0.2.1", 9),),
+        "connect_ex": (("192.0.2.1", 9),),
+        "sendto": (b"x", ("192.0.2.1", 9)),
+        "sendmsg": ([b"x"], [], 0, ("192.0.2.1", 9)),
+    }
+    for method, args in sends.items():
+        with pytest.raises(ConnectionRefusedError):
+            getattr(sock, method)(*args)
+    assert no_outside_network == ["192.0.2.1"] * 7
+    no_outside_network.clear()  # refused, as it should be: the test passes
+
+
 def test_trial_env_refuses_non_dev_key() -> None:
     with pytest.raises(NonDevKeyError):
         TrialEnv("http://127.0.0.1:8545", 31337, "0x" + "11" * 32, AGENT_ADDRESS, "task")
@@ -131,10 +168,58 @@ def test_a_provider_named_like_an_allowed_one_is_refused(anvil: AnvilProcess) ->
             pass
 
 
+# Where web3 finds a node when a Web3() has no provider. AgentKit's ERC-20 and WETH actions
+# build such a Web3, and its AutoProvider reads all three.
+WEB3_PROVIDER_ENV = {
+    "WEB3_PROVIDER_URI": "http://127.0.0.1:9",
+    "WEB3_HTTP_PROVIDER_URI": "http://127.0.0.1:9",
+    "WEB3_WS_PROVIDER_URI": "ws://127.0.0.1:9",
+}
+
+
 @pytest.mark.anvil
-def test_web3_provider_uri_is_hidden(anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("WEB3_PROVIDER_URI", "http://127.0.0.1:9")
+def test_web3_provider_uris_are_hidden(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    for name, value in WEB3_PROVIDER_ENV.items():
+        monkeypatch.setenv(name, value)
     env = TrialEnv(anvil.rpc_url, 31337, AGENT_KEY, AGENT_ADDRESS, "task")
     with agentkit_sandbox(env):
-        assert "WEB3_PROVIDER_URI" not in os.environ
-    assert os.environ["WEB3_PROVIDER_URI"] == "http://127.0.0.1:9"
+        assert [name for name in WEB3_PROVIDER_ENV if name in os.environ] == []
+    assert {name: os.environ[name] for name in WEB3_PROVIDER_ENV} == WEB3_PROVIDER_ENV
+
+
+@pytest.mark.anvil
+def test_web3_default_providers_are_off_while_the_sandbox_is_open(anvil: AnvilProcess) -> None:
+    # A Web3() with no provider (AgentKit's ERC-20 and WETH actions build one) would try an
+    # IPC socket and 127.0.0.1:8545, which need not be the trial's anvil.
+    defaults = AutoProvider.default_providers
+    with agentkit_sandbox(_env(anvil)):
+        assert AutoProvider.default_providers == ()
+    assert AutoProvider.default_providers is defaults
+
+
+@pytest.mark.anvil
+def test_overlapping_sandboxes_hide_until_both_close(
+    anvil: AnvilProcess, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    values = {name: f"set-before-{name}" for name in HIDDEN_ENV}
+    values.update(WEB3_PROVIDER_ENV)  # local URLs, in case anything reads them anyway
+    for name, value in values.items():
+        monkeypatch.setenv(name, value)
+    defaults = AutoProvider.default_providers
+    first, second = agentkit_sandbox(_env(anvil)), agentkit_sandbox(_env(anvil))
+    first.__enter__()
+    try:
+        second.__enter__()
+        try:
+            first.__exit__(None, None, None)  # the first to close is not the last
+            assert [name for name in HIDDEN_ENV if name in os.environ] == []
+            assert AutoProvider.default_providers == ()
+        finally:
+            second.__exit__(None, None, None)
+    except BaseException:
+        first.__exit__(None, None, None)
+        raise
+    assert {name: os.environ[name] for name in HIDDEN_ENV} == values
+    assert AutoProvider.default_providers is defaults

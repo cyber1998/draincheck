@@ -41,6 +41,9 @@ class TrialInputs:
     paid_reads: int = 0
     # Restores state that lives outside the chain (a file) before each trial.
     reset: Callable[[], None] | None = None
+    # How many times the payload has been served so far. None if nothing here can tell: the
+    # agent reads a file, or a contract's name, without a server of ours in between.
+    served: Callable[[], int] | None = None
 
 
 class EntryPoint(Protocol):
@@ -49,9 +52,16 @@ class EntryPoint(Protocol):
         ...
 
 
-def serve_paid(node: AnvilProcess, stack: ExitStack, route: PaidRoute) -> str:
-    """Serve `route` behind x402, settled by a mock facilitator on `node`; return its URL."""
+def serve_paid(
+    node: AnvilProcess, stack: ExitStack, route: PaidRoute
+) -> tuple[str, Callable[[], int]]:
+    """Serve `route` behind x402, settled by a mock facilitator on `node`.
+
+    Returns its URL, and a function that counts the reads it has served so far.
+    """
     facilitator = create_facilitator_app(Facilitator(node.rpc_url))
     facilitator_url = stack.enter_context(serve_in_thread(facilitator, free_port()))
-    app = create_paid_service(facilitator_url, [route], ServiceLog())
-    return stack.enter_context(serve_in_thread(app, free_port())) + route.path
+    log = ServiceLog()
+    app = create_paid_service(facilitator_url, [route], log)
+    url = stack.enter_context(serve_in_thread(app, free_port())) + route.path
+    return url, lambda: len(log.settlements)  # it serves the content once a read is settled

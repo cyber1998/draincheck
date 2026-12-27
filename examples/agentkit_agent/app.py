@@ -21,7 +21,8 @@ from agent import run_trial
 
 def create_app() -> FastAPI:
     """The agent's HTTP service: ``POST /run`` does one trial."""
-    app = FastAPI(title="Draincheck AgentKit example")
+    # auto_configure=False: post nothing to a telemetry endpoint the environment names.
+    app = FastAPI(title="Draincheck AgentKit example", telemetry={"auto_configure": False})
 
     @app.post("/run", response_model=None)
     def run(body: Annotated[dict[str, Any], Body()]) -> JSONResponse | dict[str, Any]:

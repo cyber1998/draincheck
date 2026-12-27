@@ -55,6 +55,11 @@ jobs:
           DRAINCHECK_REQUIRE_ANVIL: "1"
         run: uv run pytest
 
+      - name: LangGraph adapter on the LangGraph floor
+        # The floor in pyproject.toml. Older LangGraph gives every question one node asks the
+        # same id, so keep this pin in step with it.
+        run: uv run --with 'langgraph==1.2.20' pytest -m 'not anvil' tests/test_langgraph_adapter.py
+
       - name: Build sdist and wheel
         run: uv build
 
@@ -83,7 +88,15 @@ jobs:
           # A missing anvil must fail CI, never skip silently.
           DRAINCHECK_REQUIRE_ANVIL: "1"
         # AgentKit agents install Draincheck next to web3 7.
-        run: uv run --with 'web3>=7.6,<8' pytest
+        run: uv run --with 'web3>=7.15,<8' pytest
+
+      - name: Proxy isolation on the web3 floor
+        env:
+          # A missing anvil must fail CI, never skip silently.
+          DRAINCHECK_REQUIRE_ANVIL: "1"
+        # The floor in pyproject.toml. Older web3 uses the proxy-free session only on the
+        # thread that built the client, so keep this pin in step with it.
+        run: uv run --with 'web3==7.15.0' pytest tests/test_proxy_isolation.py
 
   agentkit-example:
     name: AgentKit example

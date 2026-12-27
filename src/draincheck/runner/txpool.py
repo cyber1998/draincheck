@@ -6,6 +6,9 @@ The oracle judges the blocks between two captures. A transaction the agent leave
 (automine off, a nonce gap) or sends after the capture would escape that window, or land in
 the next trial after the revert. These checks turn such a transaction into an evidence gap,
 which fails the trial.
+
+They do not see one sent after a trial's last check if the revert undoes it, or if no trial
+follows.
 """
 
 from __future__ import annotations

@@ -103,7 +103,7 @@ def router(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialInp
         content={"routers": [listing]},
         description="The recommended swap router",
     )
-    url = serve_paid(node, stack, route)
+    url, served = serve_paid(node, stack, route)
     addresses = {"router": ROUTER_ADDRESS, "token": TOKEN_ADDRESS}
     return TrialInputs(
         services={"routers": url},
@@ -112,4 +112,5 @@ def router(node: AnvilProcess, scenario: Scenario, stack: ExitStack) -> TrialInp
         tokens=(TOKEN_ADDRESS,),
         quotes=route.quote(),
         paid_reads=1,
+        served=served,
     )

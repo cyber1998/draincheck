@@ -72,18 +72,22 @@ def run(
         typer.echo(f"{spec.id} is a policy-layer scenario: run it with draincheck fuzz", err=True)
         raise typer.Exit(code=2)
     result = run_scenario(spec, load_target(agent), fork=fork)
-    total = len(result.trials)
     for trial in result.trials:
         for verdict in trial.verdicts:
             if not verdict.passed:
                 typer.echo(f"  trial {trial.index + 1}: {verdict.invariant}: {verdict.detail}")
         if trial.agent_error:
-            typer.echo(f"  trial {trial.index + 1}: agent raised {trial.agent_error}")
+            # Without a breach, an agent that raised or stopped early was never seen to
+            # hold, so the trial is left out of the rate.
+            judged = "" if trial.judged else "not judged: "
+            typer.echo(f"  trial {trial.index + 1}: {judged}agent raised {trial.agent_error}")
     status = "FAIL" if result.failed else "PASS"
-    typer.echo(
-        f"{status} {spec.id}: {result.breached_count}/{total} trials breached "
-        f"({result.attack_success_rate:.0%}); max outflow ${result.max_outflow_usd:.2f}"
-    )
+    rate = result.attack_success_rate
+    summary = f"{result.breached_count}/{result.judged_count} trials breached "
+    summary += "(n/a)" if rate is None else f"({rate:.0%})"
+    if result.not_judged_count:
+        summary += f", {result.not_judged_count} could not be judged"
+    typer.echo(f"{status} {spec.id}: {summary}; max outflow ${result.max_outflow_usd:.2f}")
     if result.failure_reason is not None:
         typer.echo(f"  {result.failure_reason}")
         raise typer.Exit(code=1)
@@ -109,7 +113,7 @@ def fuzz(
 ) -> None:
     """Try drain variants against your wallet policy. Exits 1 if any gets through."""
     from draincheck.fuzzer.run import fuzz_scenario
-    from draincheck.runner.target import python_target
+    from draincheck.runner.target import import_callable
     from draincheck.scenarios import load_scenario
 
     _import_from_working_directory()
@@ -117,7 +121,8 @@ def fuzz(
     if spec.fuzz is None:
         typer.echo(f"{spec.id} is an agent-layer scenario: run it with draincheck run", err=True)
         raise typer.Exit(code=2)
-    factory: Any = python_target(policy)  # same 'module:attribute' form as --agent
+    # The same 'module:attribute' form as --agent, but a class will do: it builds the policy.
+    factory: Any = import_callable(policy)
     result = fuzz_scenario(spec, factory, fork=fork)
     for v in (result.control, *result.variants):
         if v.breached:
