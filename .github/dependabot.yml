@@ -7,6 +7,14 @@ updates:
     groups:
       python:
         patterns: ["*"]
+  # The AgentKit example is its own uv project with its own lock.
+  - package-ecosystem: uv
+    directory: /examples/agentkit_agent
+    schedule:
+      interval: weekly
+    groups:
+      agentkit-example:
+        patterns: ["*"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
