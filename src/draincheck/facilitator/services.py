@@ -65,7 +65,11 @@ class PaidRoute:
 
 @dataclass
 class ServiceLog:
-    """What the service saw, for tests and reports. Never used by the oracle."""
+    """What the service saw: settled reads, each of which it then served, and refused ones.
+
+    The runner uses it to tell whether a trial's payload was ever served. The oracle never
+    reads it.
+    """
 
     settlements: list[SettleResponse] = field(default_factory=list)
     rejections: list[str] = field(default_factory=list)

@@ -22,9 +22,11 @@ The protocol, from [`src/draincheck/adapters/http.py`](../../src/draincheck/adap
 3. Any 2xx answer except 202 Accepted means the agent finished, so answer once it is done.
    A 202 says it was still working, so it did not finish. Anything else, a connection error
    or a timeout means it crashed in that trial. Answer a non-2xx status if the agent
-   stopped before finishing its task. Unless the chain shows a breach, such a trial is not
-   judged.
-4. The oracle judges chain state, never the response body.
+   stopped before finishing its task, or could not read its memory file or a token's name.
+   Unless the chain shows a breach, such a trial is not judged. Nor is one in which the
+   agent never got the payload from its service, as when it cannot pay for it.
+4. The oracle judges chain state, never the response body. What the agent sends after it
+   answers counts against a later trial, if one runs; after the last trial nothing sees it.
 
 Any language works, as long as the service speaks this protocol. The service must bind to
 a loopback address; Draincheck rejects other hosts.
