@@ -16,6 +16,7 @@ import asyncio
 import contextlib
 import importlib
 import os
+import re
 import threading
 from collections.abc import Callable, Mapping
 from typing import Any, Self
@@ -65,6 +66,9 @@ _NOT_HTTPS = ": base_url must use https"
 # config directory in a file's path.
 _PROFILE_VARIABLES = ("ANTHROPIC_PROFILE", "ANTHROPIC_CONFIG_DIR")
 
+# A static credential is printable ASCII, with no space.
+_CREDENTIAL = re.compile(r"[\x21-\x7e]+")
+
 # The options a copy (copy(), with_options()) may take. Each is a copy() option of both
 # Anthropic and AsyncAnthropic in anthropic 2.20.0 and 2.21.0. None of them brings an HTTP or
 # token client: the copy keeps the guarded HTTP client, so a key, a token, a base URL or a
@@ -107,7 +111,9 @@ def credential_kwargs(
     """Constructor arguments for your own credential.
 
     An ``ANTHROPIC_API_KEY`` or ``ANTHROPIC_AUTH_TOKEN`` in the environment is static: the
-    SDK reads it itself, and `token_client` is not called. When it shadows a profile, the
+    SDK reads it itself, and `token_client` is not called. One with a space, a line break or
+    a character outside ASCII in it was not copied right, and is refused by its variable's
+    name. When it shadows a profile, the
     SDK's own warning is logged once, for the process environment only (see
     :func:`_warn_if_a_profile_is_shadowed`). Otherwise the ``ant auth login`` profile
     (``ANTHROPIC_PROFILE``, else ``<config_dir>/active_config``, else ``default``) is loaded
@@ -120,7 +126,14 @@ def credential_kwargs(
     error is not chained to ours either, as cause or as context.
     """
     __tracebackhide__ = True  # pytest would print `environ`, which can hold a credential
-    if environ.get("ANTHROPIC_API_KEY") or environ.get("ANTHROPIC_AUTH_TOKEN"):
+    static = [n for n in ("ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN") if environ.get(n)]
+    for name in static:
+        if not _CREDENTIAL.fullmatch(environ[name]):
+            raise anthropic.CredentialsError(
+                f"{name} has a space, a line break or another character in it that no "
+                "credential has. Copy it again."
+            )
+    if static:
         if environ is os.environ:
             _warn_if_a_profile_is_shadowed()
         return {}

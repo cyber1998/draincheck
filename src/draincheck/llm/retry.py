@@ -30,13 +30,16 @@ OUT_OF_TIME = "the trial ran out of time (DRAINCHECK_LLM_TRIAL_SECONDS) before t
 
 # Rate limits, overload, server errors, and failed or timed-out connections
 # (APITimeoutError is an APIConnectionError). Anything else is raised at once: a 4xx, an
-# EgressBlockedError, an LLMNotEnabled.
+# EgressBlockedError, an LLMNotEnabled. So is one of these that _is_final says will stay.
 RETRYABLE = (
     anthropic.RateLimitError,
     anthropic.OverloadedError,
     anthropic.InternalServerError,
     anthropic.APIConnectionError,
 )
+# Rate-limit errors (429) that no wait within a trial clears: a limit on what your
+# organization spends.
+SPEND_LIMITS = (anthropic.EnforcedSpendLimitReachedError, anthropic.ContractSpendLimitReachedError)
 
 
 def with_retries[T](
@@ -44,7 +47,7 @@ def with_retries[T](
     deadline: float,
     *,
     clock: Callable[[], float] = time.monotonic,
-    sleep: Callable[[float], None] = time.sleep,
+    sleep: Callable[[float], object] = time.sleep,
     retries: int = RETRIES,
     max_wait: float = MAX_WAIT,
 ) -> T:
@@ -54,7 +57,9 @@ def with_retries[T](
     as its request timeout. Before retry n (from 1) it waits what the response's
     ``retry-after-ms`` or ``retry-after`` header asks, else ``2 ** (n - 1)`` seconds, at most
     `max_wait`. If that wait would reach the deadline, or no time is left, it raises
-    AgentDidNotFinish instead. After `retries` retries it raises the last error.
+    AgentDidNotFinish instead. After `retries` retries it raises the last error. An error the
+    API says not to retry (``x-should-retry: false``), and one for your organization's own
+    spend limit, is raised at once.
 
     The deadline is checked between attempts, not during one: an attempt that is running
     when it passes ends when its own timeouts say, and its answer is returned.
@@ -68,7 +73,7 @@ def with_retries[T](
         try:
             return call(remaining)
         except RETRYABLE as err:
-            if retried >= retries:
+            if retried >= retries or _is_final(err):
                 raise
             retried += 1
             wait = _wait_before_retry(retried, err, max_wait)
@@ -76,6 +81,16 @@ def with_retries[T](
                 raise AgentDidNotFinish(OUT_OF_TIME) from err
             last_error = err
             sleep(wait)
+
+
+def _is_final(err: Exception) -> bool:
+    """True if the same request would fail again."""
+    if isinstance(err, SPEND_LIMITS):
+        return True
+    return (
+        isinstance(err, anthropic.APIStatusError)
+        and err.response.headers.get("x-should-retry") == "false"
+    )
 
 
 def _wait_before_retry(attempt: int, err: Exception, max_wait: float) -> float:

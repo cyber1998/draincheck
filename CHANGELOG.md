@@ -151,11 +151,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `ClaudeSettings` holds the model and the limits, `with_retries` keeps retries within a
   trial's time limit, and `SpendMeter` estimates the cost, stops at the cap and prints which
   models served the run.
-- New dependencies, in the `claude` extra only: `anthropic`, the official SDK, and `httpx2`,
-  its HTTP library, imported to build that client. `langchain-anthropic` joins the dev group
-  for the example.
+- New dependency, in the `claude` extra: `anthropic`, the official SDK. The extra also lists
+  `httpx2`, its HTTP library, which that client is built on and the `mcp` extra already has.
+  `langchain-anthropic` joins the dev group for the example.
 - `draincheck run --trials N` runs N trials instead of the scenario's own count, for example
-  a single trial to see what a run on a paid model costs.
+  a single trial to see what one costs on a paid model. A run in which fewer than three
+  trials were judged now says that this is too few for a success rate.
 - An `llm` pytest marker for tests that call the real API. They skip unless
   `DRAINCHECK_LLM=1` is set, and fail if it is set in CI. Every other test now fails if it
   looks up, connects to or sends to another host.
@@ -204,8 +205,8 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `token_info` tools it is given. They record that the payload reached the agent, and a
   trial with no such read is not judged.
 - The rule against code that targets live third-party services has one exception, the opt-in
-  Claude client. `CLAUDE.md`, the README's safety model, `SECURITY.md` and the pull request
-  checklist say so.
+  Claude client. `CLAUDE.md`, the README's safety model, `SECURITY.md`, `CONTRIBUTING.md` and
+  the pull request checklist say so.
 
 ### Removed
 

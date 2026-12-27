@@ -9,14 +9,12 @@ the model runs on your machine, against a local anvil node.
 
 ## Setup
 
-Install the `claude` extra:
+Run every command here from the repository root. This one installs all the example needs. The
+dev group brings the `claude` extra and `langchain-anthropic`, so do not pass `--no-dev`:
 
 ```bash
-uv sync --extra claude
+uv sync
 ```
-
-A plain `uv sync` works too: the dev group, which it installs by default, has that extra. The
-group also has `langchain-anthropic`, which this example needs, so do not pass `--no-dev`.
 
 Sign in with the
 [`ant` CLI](https://platform.claude.com/docs/en/cli-sdks-libraries/cli/quickstart):

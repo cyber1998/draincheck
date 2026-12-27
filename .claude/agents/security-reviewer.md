@@ -16,12 +16,13 @@ Check every changed file for:
   social APIs) instead of local fakes;
 - changes that weaken `.claude/hooks/guard_rpc.py` or its tests;
 - the opt-in Claude client: `src/draincheck/llm/` is the only allowed outside connection.
-  It must send every request through `AnthropicOnlyTransport`, pin
-  https://api.anthropic.com:443, ignore proxy and base-URL environment variables, and
-  refuse a real connection without `DRAINCHECK_LLM=1`. Flag any other outside
-  connection, any import of `draincheck.llm` or `anthropic` from core code (anything in
-  `src/draincheck` outside `llm/`), and any test that could reach it without a mock
-  transport.
+  It must send every request through `AnthropicOnlyTransport` or its async twin, pin
+  https://api.anthropic.com:443, ignore proxy and base-URL environment variables, refuse a
+  real connection without `DRAINCHECK_LLM=1`, and in CI even with it, and never show a
+  credential's value in an error or a log. Flag any other outside connection, any import of
+  `draincheck.llm` or `anthropic` from core code (anything in `src/draincheck` outside
+  `llm/`), and any test that could reach it without a mock transport, except those marked
+  `llm`, which skip without the opt-in and fail in CI.
 
 You cannot edit or run anything. Report each finding with file, line, the path to the
 outside world, and the smallest fix. Say "no findings" if there are none.

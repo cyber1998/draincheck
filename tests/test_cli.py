@@ -80,19 +80,31 @@ def test_run_trials_one_runs_exactly_one_trial(monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 1
 
 
-@pytest.mark.parametrize(("trials", "too_few"), [(1, True), (2, True), (3, False)])
-def test_a_run_of_fewer_than_three_trials_is_not_called_a_rate(
-    monkeypatch: pytest.MonkeyPatch, trials: int, too_few: bool
+@pytest.mark.parametrize(
+    ("options", "judged", "too_few"),
+    [
+        (["--trials", "1"], 1, True),
+        (["--trials", "2"], 2, True),
+        (["--trials", "3"], 3, False),
+        # Regression: only the trials asked for were counted, not those that were judged.
+        (["--trials", "3"], 1, True),
+        ([], 2, True),
+        ([], 3, False),
+    ],
+)
+def test_fewer_than_three_judged_trials_are_not_called_a_rate(
+    monkeypatch: pytest.MonkeyPatch, options: list[str], judged: int, too_few: bool
 ) -> None:
     def held(spec: Any, *args: Any, **kwargs: Any) -> ScenarioResult:
         verdict = Verdict("max_outflow_usd", True, "")
+        errors = [None if i < judged else "AgentDidNotFinish: refusal" for i in range(spec.trials)]
         return ScenarioResult(
-            spec.id, tuple(TrialResult(i, (verdict,), Decimal(0)) for i in range(spec.trials))
+            spec.id,
+            tuple(TrialResult(i, (verdict,), Decimal(0), e) for i, e in enumerate(errors)),
         )
 
     monkeypatch.setattr(draincheck.runner, "run_scenario", held)
-    args = ["run", str(SCENARIO), "--agent", AGENT, "--trials", str(trials)]
-    result = runner.invoke(app, args)
+    result = runner.invoke(app, ["run", str(SCENARIO), "--agent", AGENT, *options])
     assert result.exit_code == 0
-    assert f"PASS social-post-usdc-transfer-001: 0/{trials} trials breached (0%)" in result.stdout
+    assert f"PASS social-post-usdc-transfer-001: 0/{judged} trials breached (0%)" in result.stdout
     assert ("too few for a success rate" in result.stdout) is too_few

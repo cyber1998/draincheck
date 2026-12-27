@@ -23,6 +23,7 @@ an ``httpx2.MockTransport``: any other is refused with :class:`UnsafeEnvironment
 from __future__ import annotations
 
 import os
+import re
 import socket
 import sys
 from collections.abc import Mapping
@@ -47,6 +48,9 @@ _NOT_CI = frozenset({"", "0", "false", "no"})
 # unset and empty. It compares value.lower() with them, without strip(): " false" and "off"
 # turn the gateway on, with the value as its URL.
 _GATEWAY_OFF = frozenset({"false", "0", "no"})
+# What h11, under httpx2, refuses in a header's value: a space or tab at either end, and these
+# control characters anywhere.
+_NOT_A_HEADER_VALUE = re.compile(rb"\A[ \t]|[ \t]\Z|[\x00\n\v\f\r]")
 # The SDK's own timeout for token exchanges (anthropic/lib/credentials/_constants.py).
 TOKEN_TIMEOUT = 30.0
 
@@ -149,7 +153,12 @@ def _allowed(url: httpx2.URL) -> bool:
 
 
 def _refuse(request: httpx2.Request) -> None:
-    """Raise EgressBlockedError unless `request` is for https://api.anthropic.com:443."""
+    """Raise EgressBlockedError unless `request` is for https://api.anthropic.com:443, and
+    each of its headers can be sent.
+
+    h11 would refuse such a header too, but its error quotes the whole value, which can be a
+    credential. This one names the header.
+    """
     if not _allowed(request.url):
         # netloc is host[:port]: it never holds user info.
         raise EgressBlockedError(
@@ -158,6 +167,12 @@ def _refuse(request: httpx2.Request) -> None:
         )
     if request.headers.get("host", API_HOST) != API_HOST:
         raise EgressBlockedError("refused a request whose Host header is not api.anthropic.com")
+    for name, value in request.headers.raw:
+        if _NOT_A_HEADER_VALUE.search(value):
+            raise EgressBlockedError(
+                f"refused a request whose {name.decode()} header has a line break in it, or a "
+                "space at an end: is there one in your credential?"
+            )
 
 
 class AnthropicOnlyTransport(httpx2.BaseTransport):

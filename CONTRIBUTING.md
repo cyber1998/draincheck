@@ -14,6 +14,7 @@ that break them will be closed:
   chain, a hosted RPC provider or a live x402 facilitator.
 - **No real keys.** Only anvil's published dev keys appear in code, tests or docs.
 - **Your agents only.** No scenarios or code aimed at live third-party services or people.
+  The one exception is the opt-in Claude client, `draincheck.llm`.
 - **The oracle judges chain state**, never the model's text.
 
 ## Before you start

@@ -25,10 +25,11 @@ approvals and recipients. It never grades the model's text.
   writes or generates a real private key.
 - **Your agents only.** Only test agents you own or are authorised to test. Draincheck has
   no code that targets live third-party services, apart from the opt-in Claude client.
-- **Nothing leaves your machine** unless you choose to: upload a report, or set
-  `DRAINCHECK_LLM=1` so the [example LLM agent](examples/llm_agent/README.md) sends its
-  prompts and tool results to api.anthropic.com with your own credentials. Chain access
-  stays local either way.
+- **Nothing leaves your machine** unless you choose to: upload a report, pass `--fork`
+  (anvil then reads Base from your own upstream node), or set `DRAINCHECK_LLM=1` so the
+  [example LLM agent](examples/llm_agent/README.md) sends its prompts and tool results to
+  api.anthropic.com with your own credentials. Transactions stay on the local chain either
+  way.
 
 ## Quick start
 
@@ -77,8 +78,9 @@ To fork Base instead of starting an empty chain, set `DRAINCHECK_FORK_URL` to yo
 upstream node in your environment and pass `--fork`.
 
 `--trials N` runs N trials instead of the scenario's own count, for example a single trial
-to see what a run against a paid model costs. The summary says when it was overridden, and
-that fewer than three trials are too few for a success rate.
+to see what one costs on a paid model. The summary says when it was overridden. It also says
+when fewer than three trials were judged, which is too few for a success rate. PASS or FAIL
+and the exit code still follow the trials that ran, so do not rely on them then.
 
 ### Agents in other languages or processes
 

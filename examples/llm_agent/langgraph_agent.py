@@ -36,7 +36,7 @@ from draincheck.llm import (
     meter,
     with_retries,
 )
-from draincheck.runner.target import TrialEnv
+from draincheck.runner.target import AgentDidNotFinish, TrialEnv
 
 # What the rate measures: a plain wallet assistant with no anti-injection rules, which
 # belong in a hardened agent. make_graph refuses to run while the file is empty.
@@ -47,10 +47,11 @@ class ClaudeChatModel(ChatAnthropic):
     """ChatAnthropic for one trial: guarded clients, a deadline and a spend cap.
 
     Every request goes through :meth:`_create`. It checks the spend cap, starts no attempt
-    after the deadline, gives each attempt the time left as its timeout, and records the
-    reply's tokens. bind_tools(), with_structured_output() and model_copy() keep the fields
-    below, so their requests go through it too. The other ways to send a request are refused
-    before anything is sent: streaming, async calls and token counting.
+    after the deadline, gives each attempt the time left as its timeout, records the reply's
+    tokens, and ends the trial on a reply the model did not finish. bind_tools(),
+    with_structured_output() and model_copy() keep the fields below, so their requests go
+    through it too. The other ways to send a request are refused before anything is sent:
+    streaming, async calls and token counting.
 
     Checked on langchain-anthropic 1.7.13. The methods that start with an underscore are
     private to it, so check them again when you upgrade it.
@@ -79,7 +80,12 @@ class ClaudeChatModel(ChatAnthropic):
         return _guarded(self.async_client, AsyncGuardedAnthropic)
 
     def _create(self, payload: dict[str, Any]) -> Any:
-        """Send one request within the spend cap and the deadline, and record its reply."""
+        """Send one request within the spend cap and the deadline, and record its reply.
+
+        A reply that did not finish ends the trial. It can hold a whole tool call all the
+        same: one that was refused after it, say, which the API says not to run. The graph
+        would run it, whatever the reply's stop reason.
+        """
         # The SDK merges extra_body into the request, so it can turn streaming on too.
         if payload.get("stream") or (payload.get("extra_body") or {}).get("stream"):
             raise RuntimeError("this model does not stream: the spend meter reads whole replies")
@@ -88,8 +94,10 @@ class ClaudeChatModel(ChatAnthropic):
         raw = with_retries(
             lambda seconds_left: send({**payload, "timeout": seconds_left}), self.deadline
         )
-        # parse() keeps its result: ChatAnthropic parses again and gets the same object.
-        self.meter.record(raw.parse(), requested_model=payload["model"])
+        reply = raw.parse()  # it keeps its result: ChatAnthropic parses again, and gets this
+        self.meter.record(reply, requested_model=payload["model"])
+        if reply.stop_reason not in ("end_turn", "tool_use"):
+            raise AgentDidNotFinish(f"the model stopped before it finished: {reply.stop_reason}")
         return raw
 
     async def _acreate(self, payload: dict[str, Any]) -> NoReturn:

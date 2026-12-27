@@ -564,6 +564,49 @@ def test_a_changed_host_header_is_refused(mode: str) -> None:
     assert recorder.requests == []
 
 
+# A header value that HTTP does not allow. The HTTP library refuses it too, but its error
+# quotes the whole value, which can be a credential.
+
+NOT_A_HEADER_VALUE = [
+    b"x\r",
+    b"x\n",
+    b"x\r\ny",
+    b" x",
+    b"x ",
+    b"\tx",
+    b"x\t",
+    b"x\x00",
+    b"x\vy",
+    b"\f",
+]
+
+
+@pytest.mark.parametrize("value", NOT_A_HEADER_VALUE)
+def test_the_guard_refuses_each_value_the_http_library_would_quote(value: bytes) -> None:
+    h11 = pytest.importorskip("h11")
+    headers = [(b"Host", b"api.anthropic.com"), (b"Authorization", value)]
+    with pytest.raises(h11.LocalProtocolError, match="Illegal header value") as quoted:
+        h11.Request(method="POST", target="/v1/messages", headers=headers)
+    assert repr(value) in str(quoted.value)
+    with pytest.raises(EgressBlockedError, match="Authorization header") as caught:
+        egress._refuse(httpx2.Request("POST", MESSAGES_URL, headers=headers))
+    assert repr(value) not in str(caught.value)
+
+
+@pytest.mark.parametrize("value", [b"", b"x", b"Bearer x", b"x \t y", b"\xff"])
+def test_the_guard_lets_a_value_pass_that_http_allows(value: bytes) -> None:
+    egress._refuse(httpx2.Request("POST", MESSAGES_URL, headers=[(b"Authorization", value)]))
+
+
+@pytest.mark.parametrize("mode", MODES)
+def test_a_credential_with_a_line_break_is_not_sent_or_shown(mode: str) -> None:
+    recorder = Recorder()
+    with pytest.raises(EgressBlockedError, match="Authorization header") as caught:
+        send_hi(mode, recorder, options={"api_key": f"{KEY_LIKE}\r", "max_retries": 2})
+    assert KEY_LIKE not in chain_text(caught.value)
+    assert recorder.requests == []
+
+
 # 6. Profile credentials (`ant auth login`)
 
 
@@ -739,6 +782,32 @@ def test_a_credentials_error_never_shows_a_url(monkeypatch: pytest.MonkeyPatch) 
     assert secret not in chain_text(caught.value)
     assert caught.value.__cause__ is None
     assert caught.value.__context__ is None
+    assert recorder.requests == []
+
+
+@pytest.mark.parametrize("mode", MODES)
+@pytest.mark.parametrize("name", ["ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"])
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"{KEY_LIKE}\r",
+        f"{KEY_LIKE}\n",
+        f" {KEY_LIKE}",
+        f"{KEY_LIKE} two",
+        f"\u201c{KEY_LIKE}\u201d",
+    ],
+    ids=["carriage return", "line feed", "leading space", "two words", "curly quotes"],
+)
+def test_a_key_that_was_not_copied_whole_is_refused_and_not_shown(
+    monkeypatch: pytest.MonkeyPatch, mode: str, name: str, value: str
+) -> None:
+    # Regression: the client was built, and the first request failed with an error that the
+    # HTTP library had put the whole key in. An agent server logs such an error.
+    monkeypatch.setenv(name, value)
+    recorder = Recorder()
+    with pytest.raises(anthropic.CredentialsError, match=name) as caught:
+        build(mode, recorder)
+    assert KEY_LIKE not in chain_text(caught.value)
     assert recorder.requests == []
 
 
@@ -2360,6 +2429,34 @@ def test_client_errors_are_not_retried(status: int) -> None:
     assert caught.value.status_code == status
     assert fake.sleeps == []
     assert script.attempts == 1
+
+
+@pytest.mark.parametrize("status", [429, 500, 529])
+def test_an_error_the_api_says_not_to_retry_is_raised_at_once(status: int) -> None:
+    fake = FakeTime()
+    script = Script((status, {"x-should-retry": "false", "retry-after": "1"}))
+    with pytest.raises(anthropic.APIStatusError) as caught:
+        with_retries(script.call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert caught.value.status_code == status
+    assert (fake.sleeps, script.attempts) == ([], 1)
+
+
+@pytest.mark.parametrize(
+    "limit", [anthropic.EnforcedSpendLimitReachedError, anthropic.ContractSpendLimitReachedError]
+)
+def test_a_spend_limit_is_not_retried(limit: type[anthropic.RateLimitError]) -> None:
+    # Your organization's own limit is a 429 too, and does not clear while a trial waits.
+    fake = FakeTime()
+    attempts: list[float] = []
+    response = httpx2.Response(429, request=httpx2.Request("POST", MESSAGES_URL))
+
+    def call(timeout: float) -> None:
+        attempts.append(timeout)
+        raise limit("the limit is reached", response=response, body=None)
+
+    with pytest.raises(limit):
+        with_retries(call, 1000.0, clock=fake.clock, sleep=fake.sleep)
+    assert (fake.sleeps, len(attempts)) == ([], 1)
 
 
 def test_an_egress_refusal_is_not_retried(guard_checks: list[str]) -> None:

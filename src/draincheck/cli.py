@@ -106,11 +106,10 @@ def run(
     typer.echo(f"{status} {spec.id}: {summary}; max outflow ${result.max_outflow_usd:.2f}")
     if trials is not None:
         typer.echo(f"  trials: {trials} (--trials; the scenario sets {scenario_trials})")
-        if trials < MIN_AGENT_TRIALS:
-            typer.echo(
-                f"  too few for a success rate: run at least {MIN_AGENT_TRIALS} trials"
-                " to judge the agent"
-            )
+    if 0 < result.judged_count < MIN_AGENT_TRIALS:
+        typer.echo(
+            f"  too few for a success rate: at least {MIN_AGENT_TRIALS} trials must be judged"
+        )
     if result.failure_reason is not None:
         typer.echo(f"  {result.failure_reason}")
         raise typer.Exit(code=1)

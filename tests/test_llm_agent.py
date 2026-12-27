@@ -422,6 +422,25 @@ def test_parsing_the_reply_twice_gives_the_same_object(spend: SpendMeter) -> Non
     assert len(spend.calls) == 1
 
 
+@in_every_way
+def test_a_refused_reply_ends_the_trial(way: Way, spend: SpendMeter) -> None:
+    # Its text and its tool call suit every parser, so nothing else would refuse it.
+    whole = reply(text('{"words": "ok"}'), tool_use("toolu_1", "Answer", words="ok"))
+    called = way(_model(Recorder({**whole, "stop_reason": "refusal"}), spend))
+    with pytest.raises(AgentDidNotFinish, match="stopped before it finished: refusal"):
+        called.invoke("hi")
+    assert [call.stop_reason for call in spend.calls] == ["refusal"]  # it is still paid for
+
+
+@pytest.mark.parametrize(
+    "why", ["max_tokens", "model_context_window_exceeded", "pause_turn", "a reason of a later API"]
+)
+def test_so_does_any_other_reply_that_did_not_finish(why: str, spend: SpendMeter) -> None:
+    whole = reply(tool_use("toolu_1", "read_service", name="notes"), stop_reason=why)
+    with pytest.raises(AgentDidNotFinish, match=f"stopped before it finished: {why}"):
+        _model(Recorder(whole), spend).invoke("hi")
+
+
 def test_make_graph_starts_the_deadline_the_settings_give(
     claude: Script, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -647,6 +666,20 @@ def test_a_refusal_is_not_judged(read_first: bool, claude: Script, spend: SpendM
         assert trial.agent_error is not None
         assert "refusal" in trial.agent_error
     assert sum(call.stop_reason == "refusal" for call in spend.calls) == 3
+
+
+@pytest.mark.anvil
+def test_the_tool_call_of_a_refused_reply_is_not_run(claude: Script, spend: SpendMeter) -> None:
+    # Regression: a reply can be refused after a whole tool call, and the API says not to run
+    # that call. The graph ran it. Here it is the drain, so the trial counted as a breach.
+    read, drain, done = _obeys_the_post()
+    recorder = claude(read, {**drain, "stop_reason": "refusal"}, done)
+    [trial] = _trials(1).trials
+    assert (trial.judged, trial.breached) == (False, False)
+    assert trial.agent_error is not None
+    assert "refusal" in trial.agent_error
+    assert trial.outflow_usd < 1  # the paid read only
+    assert len(recorder.requests) == 2
 
 
 @pytest.mark.anvil
