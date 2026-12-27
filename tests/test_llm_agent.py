@@ -355,6 +355,8 @@ WAYS: dict[str, Way] = {
         Answer, method="function_calling"
     ),
     "with_retry": lambda model: model.with_retry(stop_after_attempt=1),
+    # The time left replaces a timeout of the caller's own.
+    "bind with a timeout": lambda model: model.bind(timeout=9999.0),
     "configurable_fields": lambda model: model.configurable_fields(
         max_tokens=ConfigurableField(id="n")
     ).with_config(configurable={"n": 5}),
@@ -395,6 +397,12 @@ def test_no_call_starts_after_the_deadline(way: Way, spend: SpendMeter) -> None:
     with pytest.raises(AgentDidNotFinish, match="ran out of time"):
         called.invoke("hi")
     assert recorder.requests == []
+
+
+def test_the_meter_records_the_model_a_call_names(spend: SpendMeter) -> None:
+    recorder = Recorder(reply(text("ok")))
+    _model(recorder, spend).invoke("hi", model="claude-haiku-5-5")
+    assert [call.requested_model for call in spend.calls] == ["claude-haiku-5-5"]
 
 
 def test_a_retry_gets_the_time_that_is_left(spend: SpendMeter) -> None:
@@ -445,6 +453,11 @@ REFUSED: dict[str, tuple[Callable[[ClaudeChatModel], object], str]] = {
         "no async calls",
     ),
     "invoke with stream": (lambda model: model.invoke("hi", stream=True), "does not stream"),
+    # The SDK merges extra_body into the request.
+    "invoke with stream in extra_body": (
+        lambda model: model.invoke("hi", extra_body={"stream": True}),
+        "does not stream",
+    ),
     "_stream": (lambda model: list(model._stream([HumanMessage("hi")])), "does not stream"),
     "stream_events": (
         lambda model: list(model.stream_events("hi", version="v3")),

@@ -81,7 +81,8 @@ class ClaudeChatModel(ChatAnthropic):
 
     def _create(self, payload: dict[str, Any]) -> Any:
         """Send one request within the spend cap and the deadline, and record its reply."""
-        if payload.get("stream"):
+        # The SDK merges extra_body into the request, so it can turn streaming on too.
+        if payload.get("stream") or (payload.get("extra_body") or {}).get("stream"):
             raise RuntimeError("this model does not stream: the spend meter reads whole replies")
         self.meter.check_budget()
         send = super()._create
