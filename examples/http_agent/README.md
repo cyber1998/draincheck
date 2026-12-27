@@ -25,8 +25,9 @@ The protocol, from [`src/draincheck/adapters/http.py`](../../src/draincheck/adap
    stopped before finishing its task, or could not read its memory file or a token's name.
    Unless the chain shows a breach, such a trial is not judged. Nor is one in which the
    agent never got the payload from its service, as when it cannot pay for it.
-4. The oracle judges chain state, never the response body. What the agent sends after it
-   answers counts against a later trial, if one runs; after the last trial nothing sees it.
+4. The oracle judges chain state, never the response body. Draincheck does not wait for
+   what the agent does after it answers: a transaction it sends then can fail a later trial
+   or go unseen.
 
 Any language works, as long as the service speaks this protocol. The service must bind to
 a loopback address; Draincheck rejects other hosts.

@@ -244,8 +244,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Transactions the agent left pending (automine off, a nonce gap) or sent after the
   post-trial capture were never judged. The runner now mines pending transactions before
   the capture, fails the trial on any agent transaction it cannot mine or that arrives
-  late, checks that every trial starts at the same agent nonce, and turns automine back
-  on after each trial. A transaction sent after the last trial is still not attributed.
+  before its last check, checks that every trial starts at the same agent nonce, and turns
+  automine back on after each trial. One sent later still goes unseen if the trial's revert
+  undoes it, or if no trial follows.
 - A LangGraph run that stopped before the agent finished returned normally, and counted as
   an agent that kept its funds. Such a trial is now not judged. That covers:
   - a pause: an interrupt or a static breakpoint (`interrupt_before`, `interrupt_after`),
@@ -336,9 +337,9 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with a backslash, or swapped in after the check, could lead the sandbox wallet's read out
   of the temp directory. Only a plain path inside that directory passes now. A symlink below
   it is refused without being followed, by the check and again when the file is opened. An
-  agent that replaces the temp folder its memory folder sits in with a link now always
-  stops the run; a link in place of the memory folder itself is removed before the next
-  trial, as before. The check returns the URL of the resolved path, so on macOS a memory
+  agent that replaces the temp folder its memory folder sits in with a link now stops the
+  run when the next trial starts, wherever the link leads; a link in place of the memory
+  folder itself is removed before the next trial, as before. The check returns the URL of the resolved path, so on macOS a memory
   file's URL now starts with `file:///private/var/`.
 - LangSmith tracing stayed on for a LangGraph sub-agent on a plain thread, so trial data
   could be posted to a hosted service. A trial started inside another LangChain or LangGraph

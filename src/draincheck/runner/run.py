@@ -7,7 +7,9 @@ agent will find it, see :mod:`draincheck.entrypoints`) and one :class:`TrialPlan
 trial: snapshot, fund the agent, capture, let the agent act, mine what it left pending,
 capture again, judge with the oracle, revert. Trials never see each other's state. A
 transaction the oracle could not attribute to the trial (still pending, or sent after the
-capture) is an evidence gap, which fails the trial.
+capture) is an evidence gap, which fails the trial. One sent after the trial's last check
+can go unseen (:mod:`draincheck.runner.txpool`), so a target must not return before its
+agent is done.
 
 A trial in which no payload was served tested nothing, whatever kind of agent it ran: an
 agent that cannot pay an x402 service only ever sees its 402 page. Without a breach, such a
