@@ -82,7 +82,8 @@ Otherwise these rules decide, in this order:
    does not end on a model reply (a custom state that keeps only an answer, a string), every
    event counts; when it ends on a reply the log never saw, none does. A structured-output
    call (`response_format`, `with_structured_output()`) that finished may only restate the
-   answer, so it is skipped unless it is the only kind of reply in the run. It is known by the
+   answer, so it is skipped unless it is the only kind of reply in the run. So is one that
+   was cut off, if the same output was asked for again and came. Such a call is known by the
    `ls_structured_output_format` option langchain-core gives callbacks, which a model's
    `bind_tools` must pass on, as provider packages do. The run did not finish if the
    last event is a step-limit reply, a wallet tool's result, or a model reply that did not
@@ -90,8 +91,9 @@ Otherwise these rules decide, in this order:
    logged a model reply. When a node rewrites the model's last reply under its id, the reply
    counts as the model gave it, unless the new message has metadata of its own.
 
-Such a trial is not judged unless the chain shows a breach. These endings are not seen, or
-not as you might expect:
+Such a trial is not judged unless the chain shows a breach. So a graph whose held trials are
+never judged gets a rate that is too high: if a run says that trials could not be judged,
+read why before you trust its rate. These endings are not seen, or not as you might expect:
 
 - A pause in another process, such as a sub-agent behind HTTP: such a run counts as
   finished.
@@ -129,8 +131,10 @@ not as you might expect:
   LangGraph's how-to does.
 - A guard that ends the run on a wallet tool's result is not judged. Route back to the model
   instead, so it reads the result.
-- A graph whose `messages` end on a wallet tool's result that only a structured-output call
-  read is not judged. Add the model's last answer to `messages`.
+- A wallet tool's result that only a structured-output call read counts as unread. So a
+  graph that reads with a wallet tool, decides with `with_structured_output()` and then acts
+  in code is judged only when it breaches. Add its answer to `messages` as a last
+  `AIMessage`.
 - A new input to a paused graph is no answer, so the run is not judged. To decline a call at
   a breakpoint, use `update_state(config, {...}, as_node="tools")`, then `None`.
 - `interrupt_after` on the node that runs last pauses once more, with nothing left to run. A

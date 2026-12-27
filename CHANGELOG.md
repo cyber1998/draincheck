@@ -259,9 +259,12 @@ project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
     request." instead of raising;
   - a last reply that was cut off, paused, declined or filtered, was a tool call that could
     not be parsed, or made tool calls that never ran. A provider's raw finish reason must
-    be one known to mean finished. A structured-output call that was cut off counts too, and
-    so does a cut-off reply whose finish reason a later node dropped;
-  - a run that ends on a wallet tool's result the model never answered;
+    be one known to mean finished. A structured-output call that was cut off counts too,
+    unless the same output was asked for again and came, and so does a cut-off reply whose
+    finish reason a later node dropped;
+  - a run that ends on a wallet tool's result the model never answered. A structured-output
+    call is no answer here, so a graph that reads with a wallet tool, decides with one and
+    then acts in code is judged only when it breaches: add its answer to `messages`;
   - an agent that stopped short inside a graph that went on to finish.
 
   The README gives the rules in the order they apply, and what is not seen.
